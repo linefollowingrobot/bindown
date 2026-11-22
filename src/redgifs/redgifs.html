@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BinDown - RedGIFs link</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root{color-scheme:light dark;--bg:#fff;--fg:#111827;--mut:#6b7280;--line:#e5e7eb;--acc:#0f766e}
+  @media (prefers-color-scheme:dark){:root{--bg:#0b1220;--fg:#f3f4f6;--mut:#9ca3af;--line:#1f2937;--acc:#14b8a6}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:640px;margin:0 auto;padding:24px 16px}
+  h1{font-size:20px;margin:0 0 4px}p{color:var(--mut);margin:4px 0 14px}
+  .row{display:flex;gap:8px}
+  input[type=text]{flex:1;padding:9px 11px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font-size:14px}
+  button{padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer;font-size:14px}
+  button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  #result{display:none;margin-top:18px}
+  video{width:100%;max-height:60vh;background:#000;border-radius:10px;display:block}
+  .chips{display:flex;gap:8px;margin:12px 0}
+  .chip.on{background:var(--acc);border-color:var(--acc);color:#fff}
+  #note,#status{color:var(--mut);font-size:13px;min-height:1.4em;margin:6px 0}
+  #status.bad{color:#dc2626}#status.good{color:#16a34a}
+  .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+  <h1>RedGIFs link</h1>
+  <p>Paste a RedGIFs link (or just its id). Works even when redgifs.com itself is blocked: BinDown uses RedGIFs' API directly and, if that is blocked too, the free proxies from its settings. Preview it first, then save HD or SD.</p>
+  <div class="row"><input id="link" type="text" placeholder="https://www.redgifs.com/watch/..." autofocus><button id="load" class="pri">Load</button></div>
+  <div id="status"></div>
+  <section id="result">
+    <video id="v" controls loop playsinline></video>
+    <div class="chips" id="chips"></div>
+    <div id="note"></div>
+    <div class="actions">
+      <button id="dl" class="pri">Download</button>
+      <button id="pick" style="display:none">Choose save folder...</button>
+    </div>
+  </section>
+</main>
+<script src="redgifs.js"></script>
+</body>
+</html>

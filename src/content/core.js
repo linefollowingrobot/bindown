@@ -1,0 +1,1156 @@
+/* BinDown core: shared helpers, hover button, floating panel, option forms, video preview, bulk-download runner.
+ * Site modules (content/sites/*.js) call BinDown.register(site) - see README for the site contract. */
+(function (g) {
+  'use strict';
+  const BD = (g.BinDown = g.BinDown || {});
+  if (BD.core) return;
+  BD.core = true;
+  BD.sites = BD.sites || {};
+  const api = g.browser && g.browser.runtime ? g.browser : g.chrome;
+  BD.api = api;
+
+  /* ---------------------------------------------------------------- utils */
+  // Rejects instead of hanging forever if the background script never answers.
+  function withTimeout(p, ms, what) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`${what} timed out - is the extension's background script running? (Reload the extension and this page.)`)), ms);
+      p.then(
+        (v) => (clearTimeout(t), resolve(v)),
+        (e) => (clearTimeout(t), reject(e))
+      );
+    });
+  }
+  function send(msg) {
+    try {
+      const long = msg.type === 'bd:download' || msg.type === 'bd:sleep';
+      const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
+      return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
+        if (r && r.error) throw new Error(r.error);
+        return r;
+      });
+    } catch (e) {
+      return Promise.reject(new Error('BinDown was reloaded - refresh this page.'));
+    }
+  }
+  BD.send = send;
+  BD.step = (t) => {
+    if (BD.job) BD.job.step = t;
+    render();
+  };
+
+  const U = (BD.util = {
+    sleepLocal: (ms) => new Promise((r) => setTimeout(r, ms)),
+    // Long sleeps go through the background script so hidden-tab timer throttling can't stall bulk jobs.
+    sleep(ms) {
+      return ms < 800 ? U.sleepLocal(ms) : send({ type: 'bd:sleep', ms }).catch(() => U.sleepLocal(ms));
+    },
+    jitter: (a, b) => a + Math.random() * (b - a),
+    pad: (n) => String(n).padStart(2, '0'),
+    ymd(d) {
+      return d.getFullYear() + '-' + U.pad(d.getMonth() + 1) + '-' + U.pad(d.getDate());
+    },
+    ext(url, fallback) {
+      try {
+        const m = new URL(url).pathname.match(/\.([a-z0-9]{2,4})$/i);
+        const e = m && m[1].toLowerCase();
+        if (e && ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mov', 'webm', 'heic'].includes(e)) return '.' + e;
+      } catch (e) {}
+      return fallback.startsWith('.') ? fallback : '.' + fallback;
+    },
+    extFromMime(mime, fallback) {
+      const m = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif', 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov' }[String(mime).split(';')[0]];
+      return m || fallback;
+    },
+    clean(s) {
+      return (
+        String(s == null ? '' : s)
+          .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+          .replace(/[. ]+$/, '')
+          .slice(0, 80) || 'unknown'
+      );
+    },
+    key: (s) => U.clean(s).toLowerCase(),
+    // Identity of the media behind a file address, so the same picture/video posted or reposted in several posts
+    // (Reddit reposts, retweets, repins) is recognised. null = unknown host: never treated as a duplicate.
+    mediaKey(url) {
+      let u;
+      try {
+        u = new URL(url);
+      } catch (e) {
+        return null;
+      }
+      const h = u.hostname;
+      const p = u.pathname;
+      let m;
+      if (h === 'i.redd.it' || h === 'preview.redd.it') return (m = p.match(/\/([A-Za-z0-9_-]+)\.[A-Za-z0-9]+$/)) ? 'reddit:img:' + m[1].toLowerCase() : null;
+      if (h === 'v.redd.it') return (m = p.match(/^\/([A-Za-z0-9]+)\//)) ? 'reddit:vid:' + m[1] : null;
+      if (h === 'i.imgur.com') return (m = p.match(/^\/([A-Za-z0-9]+)\./)) ? 'imgur:' + m[1] : null;
+      if (h === 'pbs.twimg.com') return (m = p.match(/^\/media\/([A-Za-z0-9_-]+)/)) ? 'x:img:' + m[1] : null;
+      if (h === 'video.twimg.com') {
+        m = p.match(/\/(?:ext_tw_video|amplify_video)\/(\d+)\//) || p.match(/\/tweet_video\/([A-Za-z0-9_-]+)\./);
+        return m ? 'x:vid:' + m[1] : null;
+      }
+      if (h.endsWith('pinimg.com')) return (m = p.match(/\/([0-9a-f]{20,})\.[A-Za-z0-9]+$/i)) ? 'pin:' + m[1].toLowerCase() : null;
+      return null;
+    },
+    unescapeJson(s) {
+      try {
+        return JSON.parse('"' + s + '"');
+      } catch (e) {
+        return s;
+      }
+    },
+    decodeEntities(s) {
+      return String(s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x2F;/g, '/').replace(/&#39;/g, "'");
+    },
+  });
+
+  BD.DEFAULT_SETTINGS = {
+    rootFolder: 'BinDown',
+    fileConcurrency: 3,
+    postConcurrency: 2,
+    pageDelayMs: 1500,
+    redgifsQuality: 'hd', // quality the Download button saves: 'hd' | 'sd' (the preview button lets you choose each time)
+    dedupeMedia: true, // bulk jobs: save the same picture/video only once even when several posts (reposts, retweets) contain it
+    dedupeSimilar: true, // bulk jobs: skip look-alike pictures (same photo re-compressed/resized); a better copy is still saved
+    useProxy: true, // fallback only: used when a RedGIFs / public X address can't be reached directly
+    proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
+  };
+  BD.getSettings = async function () {
+    const { settings = {} } = await withTimeout(Promise.resolve(api.storage.local.get('settings')), 10000, 'reading settings');
+    return Object.assign({}, BD.DEFAULT_SETTINGS, settings);
+  };
+  BD.saveSetting = async function (patch) {
+    const { settings = {} } = await api.storage.local.get('settings');
+    await api.storage.local.set({ settings: Object.assign({}, settings, patch) });
+  };
+
+  // fetch with retry on 429/5xx. Throws Error with .status on a final failure.
+  BD.fetchRetry = async function (url, opts, tries) {
+    tries = tries || 4;
+    for (let a = 1; ; a++) {
+      let res;
+      try {
+        res = await fetch(url, opts);
+      } catch (e) {
+        if (a >= tries) throw e;
+        await U.sleep(2000 * a);
+        continue;
+      }
+      if (res.ok) return res;
+      if ((res.status === 429 || res.status >= 500) && a < tries) {
+        const wait = res.status === 429 ? 30 * a : 5 * a;
+        BD.setNote(`Server said ${res.status} - waiting ${wait}s before retrying...`);
+        await U.sleep(wait * 1000);
+        BD.setNote('');
+        continue;
+      }
+      const err = new Error('HTTP ' + res.status);
+      err.status = res.status;
+      throw err;
+    }
+  };
+  // JSON from another site, fetched by the background script. proxy:true allows the proxy fallback (RedGIFs only).
+  BD.bgFetchJson = (url, headers, proxy) => send({ type: 'bd:fetchJson', url, headers, proxy: !!proxy });
+  BD.bgFetchText = (url, headers, proxy) => send({ type: 'bd:fetchText', url, headers, proxy: !!proxy });
+
+  // Fetch a file as a Blob. Direct first; with proxy:true and the setting on, falls back to the configured free proxies.
+  BD.fetchBlob = async function (url, opts) {
+    const proxy = opts && opts.proxy;
+    const timed = (u, ms) => {
+      const c = new AbortController();
+      const t = setTimeout(() => c.abort(), ms);
+      return fetch(u, { credentials: 'omit', signal: c.signal }).finally(() => clearTimeout(t));
+    };
+    let err;
+    try {
+      const r = await timed(url, 12000);
+      if (r.ok) return { blob: await r.blob(), via: null };
+      err = new Error('HTTP ' + r.status);
+    } catch (e) {
+      err = e && e.name === 'AbortError' ? new Error('no answer within 12 seconds (blocked or geo-restricted?)') : e;
+    }
+    const s = await BD.getSettings();
+    if (!proxy || !s.useProxy || !s.proxies.length) throw err;
+    try {
+      return await Promise.any(
+        s.proxies.map(async (tpl) => {
+          const r = await timed(tpl.replace('{url}', encodeURIComponent(url)), 15000);
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          const b = await r.blob();
+          if (!(b.size > 2000 && !/text|json|html/.test(b.type))) throw new Error('not a video');
+          return { blob: b, via: new URL(tpl.replace('{url}', 'x')).hostname };
+        })
+      );
+    } catch (e) {
+      throw new Error((err && err.message) || String(err));
+    }
+  };
+
+  BD.setNote = function (t) {
+    if (BD.job) {
+      BD.job.note = t;
+      render();
+    }
+  };
+
+  /* ------------------------------------------------------------ downloading */
+  // post.record overrides which "already downloaded" list a post is tracked in: { platform, owner, id }
+  function recordFor(post) {
+    if (post.record) return { platform: post.record.platform, owner: U.key(post.record.owner), id: String(post.record.id) };
+    return post.id && (post.platform === 'instagram' || post.platform === 'facebook') ? { platform: post.platform, owner: U.key(post.owner), id: String(post.id) } : null;
+  }
+  BD.recordFor = recordFor;
+
+  const SAVE_HINT =
+    "Waiting on Chrome... if a 'Save as' window is showing, turn off 'Ask where to save each file before downloading' in chrome://settings/downloads (Firefox: Settings > Files and Applications > 'Always ask you where to save files').";
+  const SAVE_DIALOG_MSG =
+    "Chrome asked where to save a file, so BinDown stopped. For hands-free downloading, turn off 'Ask where to save each file before downloading' in chrome://settings/downloads (Firefox: Settings > Files and Applications > uncheck 'Always ask you where to save files'). Then run Download all again - it resumes where it stopped.";
+  BD.SAVE_DIALOG_MSG = SAVE_DIALOG_MSG;
+
+  // Files of a post may carry a Blob (WhatsApp statuses, RedGIFs loaded through a proxy).
+  const saveFilesRaw = async (post) => {
+    // Folder mode (Chrome): write straight into the folder you picked - silent, no Save dialogs.
+    if (BD.fs && (await BD.fs.active())) {
+      try {
+        return await BD.fs.save(post);
+      } catch (e) {
+        if (!e.fallback) throw e; // otherwise fall through to the Downloads folder for this post
+      }
+    }
+    const made = [];
+    const files = post.files.map((f) => {
+      if (!f.blob) return f;
+      const url = URL.createObjectURL(f.blob);
+      made.push(url);
+      return { url, name: f.name, optional: f.optional, key: f.key };
+    });
+    const t = setTimeout(() => BD.setNote(SAVE_HINT), 8000);
+    try {
+      const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post) });
+      if (res.failed && !res.canceled && post.proxyFallback) {
+        // direct address unreachable (blocked?) -> fetch through a free proxy, then save the bytes ourselves
+        try {
+          const loaded = [];
+          for (const f of post.files) {
+            const r = f.blob ? { blob: f.blob } : await BD.fetchBlob(f.url, { proxy: true });
+            loaded.push({ name: f.name, blob: r.blob, optional: f.optional });
+          }
+          return await BD.saveFiles({ ...post, files: loaded, proxyFallback: false });
+        } catch (e) {
+          /* keep the original failure */
+        }
+      }
+      return res;
+    } finally {
+      clearTimeout(t);
+      if (BD.job && BD.job.note === SAVE_HINT) BD.setNote('');
+      setTimeout(() => made.forEach((u) => URL.revokeObjectURL(u)), 60000);
+    }
+  };
+
+  // Media already saved earlier (any post/run) - plus ones being saved right now by parallel workers.
+  const reservedMedia = new Set();
+  // opts.dedupe: skip files whose media (see U.mediaKey, or file.key) was saved before. Used by bulk jobs; an explicit
+  // single click always saves what you asked for.
+  BD.saveFiles = async (post, opts) => {
+    if (!(opts && opts.dedupe)) return saveFilesRaw(post);
+    const keyOf = (f) => f.key || U.mediaKey(f.url);
+    const keys = post.files.map(keyOf);
+    const wanted = keys.filter(Boolean);
+    let seen = new Set();
+    if (wanted.length) seen = new Set((await send({ type: 'bd:mediaSeen', keys: wanted })) || []);
+    const dup = (i) => keys[i] && (seen.has(keys[i]) || reservedMedia.has(keys[i]));
+    let files = post.files.filter((f, i) => !dup(i)).map((f) => ({ ...f, key: keyOf(f) || undefined }));
+    let skipped = post.files.length - files.length;
+    let imgNames = [];
+    // look-alike pictures (same photo re-compressed / resized): skip them, or save the better copy
+    if (opts.similar && BD.phash && files.length) {
+      const sim = await BD.phash.filterFiles(files, (u) => BD.fetchBlob(u));
+      skipped += sim.skipped;
+      files = sim.files;
+      imgNames = files.filter((f) => f.blob).map((f) => f.name);
+    }
+    if (!files.length) {
+      // every file in this post was already saved from another post: nothing to download, but the post counts as done
+      const rec = recordFor(post);
+      if (rec) await send({ type: 'bd:markDone', record: rec }).catch(() => {});
+      return { ok: 0, failed: 0, errors: [], dir: '', duplicate: true, skippedFiles: skipped };
+    }
+    const mine = files.map((f) => f.key).filter(Boolean);
+    mine.forEach((k) => reservedMedia.add(k));
+    let res;
+    try {
+      res = await saveFilesRaw({ ...post, files });
+    } finally {
+      mine.forEach((k) => reservedMedia.delete(k));
+    }
+    if (imgNames.length && (res.failed || res.canceled || res.stop)) await send({ type: 'bd:imgForget', names: imgNames }).catch(() => {});
+    res.skippedFiles = skipped;
+    return res;
+  };
+
+  // Posts with several qualities (RedGIFs): pick one without asking.
+  const variantFile = (post, v) => ({ url: v.url, name: v.name, key: post.platform === 'redgifs' ? `redgifs:${post.id}:${v.key}` : undefined });
+  BD.pickVariant = function (post, quality) {
+    const vs = post.variants;
+    if (!vs || !vs.length) return post;
+    const v = vs.find((x) => x.key === quality) || vs[0];
+    post.files = [variantFile(post, v)];
+    return post;
+  };
+  // ...or ask: honours the saved choice (Settings > RedGIFs quality), otherwise shows the preview dialog.
+  // The Download button never opens a dialog: it saves the quality chosen in Settings (HD by default).
+  BD.chooseVariant = async function (post) {
+    if (!post.variants || !post.variants.length) return post;
+    const s = await BD.getSettings();
+    return BD.pickVariant(post, s.redgifsQuality === 'sd' ? 'sd' : 'hd');
+  };
+  // After the player: apply the quality (and the already-loaded bytes, if a proxy was needed) the user picked.
+  BD.applyChoice = function (post, choice) {
+    const v = post.variants.find((x) => x.key === choice.key) || post.variants[0];
+    post.files = [choice.blob ? { ...variantFile(post, v), blob: choice.blob } : variantFile(post, v)];
+    return post;
+  };
+
+  // "Save every one as it plays" toggle for viewers that auto-advance (Facebook / WhatsApp stories).
+  //   find():   the <img>/<video> currently shown, or null
+  //   toPost(media): async -> Post for it (or null to skip)
+  BD.makeAutoSaver = function ({ label, hint, find, toPost }) {
+    let on = false;
+    let timer = 0;
+    let busy = false;
+    const seen = new Set();
+    let saved = 0;
+    const tick = async () => {
+      if (busy) return;
+      let media = null;
+      try {
+        media = find();
+      } catch (e) {}
+      const key = media && (media.currentSrc || media.src);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      busy = true;
+      try {
+        const post = await toPost(media);
+        if (post && post.files.length) {
+          const res = await BD.saveFiles(post);
+          if (res.canceled || res.stop) throw new Error(res.stop || SAVE_DIALOG_MSG);
+          if (res.ok) {
+            saved++;
+            toast(`Auto-saved #${saved} to ${res.dir}`);
+          }
+        }
+      } catch (e) {
+        toast(e.message || String(e), true);
+      }
+      busy = false;
+    };
+    return {
+      label: () => (on ? `Auto-save: ON (${saved} saved) - click to stop` : label),
+      hint,
+      run() {
+        on = !on;
+        clearInterval(timer);
+        if (on) {
+          saved = 0;
+          timer = setInterval(tick, 1200);
+          tick();
+        }
+      },
+    };
+  };
+
+  /* ------------------------------------------------------------ bulk runner */
+  const CANCEL = { cancelled: true };
+
+  async function runBulk(bulk, values) {
+    if (BD.job && (BD.job.status === 'running' || BD.job.status === 'starting')) return;
+    const job = (BD.job = {
+      title: bulk.label,
+      status: 'starting',
+      paused: false,
+      cancelled: false,
+      note: '',
+      folder: '',
+      known: 0,
+      stats: { total: null, seen: 0, done: 0, skipped: 0, failed: 0, files: 0, dupes: 0 },
+      errors: [],
+    });
+    job.gate = async () => {
+      while (job.paused && !job.cancelled) await U.sleepLocal(400);
+      if (job.cancelled) throw CANCEL;
+    };
+    openPanel(true);
+    render();
+    try {
+      // Ask for a save folder first - this must happen right inside the click (needs a user gesture).
+      if (BD.fs && BD.fs.supported) {
+        const r = await BD.fs.ready(true);
+        if (r.error) throw new Error(r.error);
+      }
+      job.where = BD.fs && (await BD.fs.active()) ? BD.fs.name + '/' : 'Downloads/' + (await BD.getSettings()).rootFolder + '/';
+      BD.step('reading the page');
+      const plan = await bulk.plan(job, values || {});
+      job.title = plan.title;
+      job.stats.total = plan.total || null;
+      job.folder = plan.folder || '';
+      job.status = 'running';
+      BD.step('checking what is already downloaded');
+      const doneSet = new Set((await send({ type: 'bd:getDone', platform: plan.platform, owner: U.key(plan.owner) })) || []);
+      job.known = doneSet.size;
+      BD.step('loading settings');
+      const it = plan.iterate(job);
+      const settings = await BD.getSettings();
+      const conc = Math.max(1, Math.min(4, settings.postConcurrency));
+      const dedupe = settings.dedupeMedia !== false;
+      BD.step('collecting posts');
+
+      const handle = async (e) => {
+        if (doneSet.has(String(e.id))) {
+          job.stats.skipped++;
+          job.stats.seen++;
+          return;
+        }
+        try {
+          const post = await e.getPost();
+          if (!post || !post.files.length) throw new Error('no downloadable media found');
+          if (!post.record && plan.recordPlatform) post.record = { platform: plan.recordPlatform, owner: plan.owner, id: e.id };
+          const res = await BD.saveFiles(post, { dedupe, similar: dedupe && settings.dedupeSimilar !== false });
+          job.stats.files += res.ok;
+          job.stats.dupes += res.skippedFiles || 0;
+          if (res.duplicate) {
+            doneSet.add(String(e.id)); // all of it was already saved from another post (repost / retweet)
+            job.stats.seen++;
+            return;
+          }
+          if (res.canceled || res.stop) {
+            // a Save dialog was dismissed / folder access lost: stop the whole job instead of looping
+            job.fatal = res.stop || SAVE_DIALOG_MSG;
+            job.cancelled = true;
+            throw CANCEL;
+          }
+          if (res.failed) {
+            job.stats.failed++;
+            job.errors.push(`${e.id}: ${res.errors[0] || 'download failed'}`);
+          } else {
+            job.stats.done++;
+            doneSet.add(String(e.id));
+          }
+        } catch (err) {
+          if (err === CANCEL) throw err;
+          job.stats.failed++;
+          job.errors.push(`${e.id}: ${err.message}`);
+        }
+        job.stats.seen++;
+      };
+      const worker = async () => {
+        for (;;) {
+          await job.gate();
+          const r = await it.next();
+          if (r.done) return;
+          await handle(r.value);
+          render();
+        }
+      };
+      const results = await Promise.allSettled(Array.from({ length: conc }, worker));
+      const fatal = results.find((r) => r.status === 'rejected' && r.reason !== CANCEL);
+      if (fatal) throw fatal.reason;
+      job.status = job.cancelled ? 'cancelled' : 'finished';
+      if (it.return) it.return();
+    } catch (err) {
+      if (err === CANCEL) job.status = 'cancelled';
+      else {
+        job.status = 'error';
+        job.errors.push(err.message || String(err));
+        job.fatal = err.message || String(err);
+      }
+    }
+    job.note = '';
+    render();
+  }
+
+  /* --------------------------------------------------------------------- UI */
+  const CSS = `
+:host{all:initial}
+*{box-sizing:border-box;font-family:-apple-system,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif}
+.hb{position:fixed;z-index:2147483647;width:38px;height:38px;border-radius:50%;border:2px solid rgba(255,255,255,.9);
+  background:linear-gradient(135deg,#14b8a6,#0f766e);color:#fff;cursor:pointer;display:none;align-items:center;justify-content:center;
+  box-shadow:0 2px 10px rgba(0,0,0,.45);padding:0;transition:transform .12s}
+.hb:hover{transform:scale(1.1)}
+.hb svg{width:20px;height:20px}
+.hb.err{background:#dc2626}.hb.ok{background:#16a34a}
+.hb.pb{background:linear-gradient(135deg,#6366f1,#4338ca)}.hb.pb svg{width:18px;height:18px;margin-left:2px}.hb.pb.busy svg{opacity:.4}
+.spin{width:18px;height:18px;border:3px solid rgba(255,255,255,.4);border-top-color:#fff;border-radius:50%;animation:s .7s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+.fab{position:fixed;z-index:2147483646;width:44px;height:44px;border-radius:14px;border:0;cursor:pointer;
+  background:linear-gradient(135deg,#14b8a6,#0f766e);color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:0;opacity:.82}
+.fab:hover,.fab.busy{opacity:1}.fab svg{width:24px;height:24px;flex:none}
+.fab.wide{width:auto;padding:0 16px 0 12px;gap:8px;opacity:1;font:600 14px -apple-system,"Segoe UI",Roboto,sans-serif}
+.panel{position:fixed;z-index:2147483646;width:340px;max-height:78vh;overflow:auto;background:#111827;color:#f3f4f6;
+  border-radius:14px;box-shadow:0 10px 40px rgba(0,0,0,.55);border:1px solid #1f2937;padding:14px;font-size:13px;line-height:1.4;display:none}
+.panel.open{display:block}
+.hd{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.hd b{font-size:15px}.hd .site{color:#9ca3af;flex:1}
+.x{background:none;border:0;color:#9ca3af;font-size:18px;cursor:pointer;padding:0 4px}
+.act{display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;border-radius:10px;border:1px solid #374151;background:#1f2937;color:#f9fafb;cursor:pointer;font-size:13px}
+.act:hover{background:#273244}.act.primary{background:#0f766e;border-color:#14b8a6}.act.primary:hover{background:#0d9488}
+.act small{display:block;color:#a7b0bd;margin-top:2px;font-size:11.5px}
+.mut{color:#9ca3af;font-size:12px;margin:6px 0}
+.sec{border-top:1px solid #1f2937;margin-top:10px;padding-top:6px}
+.lb{display:block;color:#9ca3af;font-size:11.5px;margin:7px 0 2px}
+.fld{display:block;width:100%;padding:6px 8px;background:#1f2937;color:#f3f4f6;border:1px solid #374151;border-radius:8px;font-size:12.5px}
+textarea.fld{min-height:52px;resize:vertical}
+.bar{height:10px;background:#1f2937;border-radius:6px;overflow:hidden;margin:10px 0 6px}
+.fill{height:100%;background:linear-gradient(90deg,#14b8a6,#2dd4bf);transition:width .3s}
+.ind .fill{width:35%!important;animation:ind 1.2s ease-in-out infinite alternate}
+@keyframes ind{from{margin-left:0}to{margin-left:65%}}
+.row{display:flex;gap:8px}.row .act{text-align:center;margin:8px 0 0}
+.bad{color:#fca5a5}.good{color:#86efac}
+.log{margin-top:8px;max-height:90px;overflow:auto;font-size:11px;color:#fca5a5;word-break:break-all}
+.toast{position:fixed;right:18px;bottom:72px;z-index:2147483647;background:#111827;color:#f9fafb;padding:10px 14px;border-radius:10px;font-size:13px;
+  box-shadow:0 6px 24px rgba(0,0,0,.5);border-left:4px solid #14b8a6;max-width:320px;display:none}
+.toast.bad{border-color:#dc2626}.toast.show{display:block}
+.modal{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px}
+.card{background:#111827;color:#f3f4f6;border:1px solid #1f2937;border-radius:16px;padding:16px;width:min(520px,100%);max-height:92vh;overflow:auto;font-size:13px}
+.card.wide{padding:0;width:min(560px,100%);overflow:hidden}
+.pframe{display:block;width:100%;height:min(86vh,720px);border:0;background:#111827}
+.card h3{margin:0 0 10px;font-size:15px}
+.card video{width:100%;max-height:52vh;background:#000;border-radius:10px;display:block}
+.chips{display:flex;gap:8px;margin:10px 0}
+.chip{padding:6px 14px;border-radius:999px;border:1px solid #374151;background:#1f2937;color:#f3f4f6;cursor:pointer;font-size:12.5px}
+.chip.on{background:#0f766e;border-color:#14b8a6}
+.chk{display:flex;align-items:center;gap:6px;color:#9ca3af;font-size:12px;margin-top:8px}
+`;
+  const ICON =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>';
+  const CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  const CROSS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+  const PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>';
+
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === 'class') el.className = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (v !== false && v != null) el.setAttribute(k, v);
+    }
+    for (const k of kids.flat()) if (k != null && k !== false) el.append(k.nodeType ? k : document.createTextNode(String(k)));
+    return el;
+  }
+
+  let site = null;
+  let ui = null;
+  let cur = null; // current hover target {el, ref}
+  let hideT = 0;
+  let panelOpen = false;
+  BD.formValues = {};
+
+  function buildUI() {
+    const host = document.createElement('div');
+    host.id = 'bindown-root';
+    const root = host.attachShadow({ mode: 'open' });
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS);
+      root.adoptedStyleSheets = [sheet];
+    } catch (e) {
+      root.append(h('style', {}, CSS));
+    }
+    const hb = h('button', { class: 'hb', title: 'Download' });
+    hb.innerHTML = ICON;
+    // second round button, only on videos/GIFs: watch it first (sound, HD/SD) instead of downloading right away
+    const pb = h('button', { class: 'hb pb', title: 'Preview: watch it and choose HD or SD' });
+    pb.innerHTML = PLAY;
+    const fab = h('button', { class: 'fab', title: 'BinDown' });
+    fab.innerHTML = ICON;
+    const panel = h('div', { class: 'panel' });
+    const toast = h('div', { class: 'toast' });
+    root.append(hb, pb, fab, panel, toast);
+    (document.body || document.documentElement).append(host);
+    ui = { host, root, hb, pb, fab, panel, toast };
+
+    hb.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (cur) downloadTarget(cur);
+    });
+    pb.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (cur) previewTarget(cur);
+    });
+    // The corner button: a per-site default position that stays clear of the site's own controls, draggable anywhere.
+    let drag = null;
+    let suppressClick = false;
+    applyFab();
+    fab.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const r = fab.getBoundingClientRect();
+      drag = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top, moved: false };
+      try { fab.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    fab.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.sx;
+      const dy = e.clientY - drag.sy;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      const f = fab.style;
+      f.right = f.bottom = '';
+      f.left = drag.ox + dx + 'px';
+      f.top = drag.oy + dy + 'px';
+      clampFab();
+      positionPanel();
+      hideBtn();
+    });
+    fab.addEventListener('pointerup', () => {
+      if (!drag) return;
+      const moved = drag.moved;
+      drag = null;
+      if (moved) {
+        suppressClick = true;
+        setTimeout(() => (suppressClick = false), 0);
+        const r = fab.getBoundingClientRect();
+        try { localStorage.setItem('bindown-fab', JSON.stringify({ x: r.left / innerWidth, y: r.top / innerHeight })); } catch (err) {}
+      }
+    });
+    fab.addEventListener('dblclick', () => {
+      try { localStorage.removeItem('bindown-fab'); } catch (err) {}
+      applyFab();
+      positionPanel();
+    });
+    fab.addEventListener('click', () => {
+      if (!suppressClick) openPanel(!panelOpen);
+    });
+    document.addEventListener('mouseover', onOver, true);
+    document.addEventListener('mouseout', () => scheduleHide(), true);
+    addEventListener('scroll', place, true);
+    addEventListener('resize', () => {
+      place();
+      clampFab();
+      positionPanel();
+    });
+    let lastHref = location.href;
+    updateFab();
+    setInterval(() => {
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        hideBtn();
+        if (panelOpen) render();
+      }
+      updateFab();
+      if (!host.isConnected) (document.body || document.documentElement).append(host);
+    }, 1000);
+  }
+
+  // Where the button sits: your dragged position if you moved it, else the site's default (site.fab), else bottom-right.
+  function applyFab() {
+    if (!ui) return;
+    const f = ui.fab.style;
+    f.left = f.right = f.top = f.bottom = '';
+    let saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem('bindown-fab') || 'null');
+    } catch (e) {}
+    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+      f.left = Math.round(saved.x * innerWidth) + 'px';
+      f.top = Math.round(saved.y * innerHeight) + 'px';
+      clampFab();
+    } else {
+      const pos = (site && site.fab) || { right: '18px', bottom: '18px' };
+      for (const k of Object.keys(pos)) f[k] = pos[k];
+    }
+  }
+  // keep a dragged button fully on screen (also after a label change widens it)
+  function clampFab() {
+    if (!ui || !ui.fab.style.left) return;
+    const r = ui.fab.getBoundingClientRect();
+    const f = ui.fab.style;
+    f.left = Math.min(Math.max(r.left, 6), Math.max(6, innerWidth - r.width - 6)) + 'px';
+    f.top = Math.min(Math.max(r.top, 6), Math.max(6, innerHeight - r.height - 6)) + 'px';
+  }
+  // the panel opens next to the button, on the side with room
+  function positionPanel() {
+    if (!ui || !panelOpen) return;
+    const r = ui.fab.getBoundingClientRect();
+    const p = ui.panel.style;
+    p.left = p.right = p.top = p.bottom = '';
+    if (r.top < innerHeight / 2) {
+      p.top = Math.round(r.bottom + 10) + 'px';
+      p.maxHeight = Math.max(220, innerHeight - r.bottom - 26) + 'px';
+    } else {
+      p.bottom = Math.round(innerHeight - r.top + 10) + 'px';
+      p.maxHeight = Math.max(220, r.top - 26) + 'px';
+    }
+    if (r.left + r.width / 2 < innerWidth / 2) p.left = Math.max(8, Math.round(r.left)) + 'px';
+    else p.right = Math.max(8, Math.round(innerWidth - r.right)) + 'px';
+  }
+
+  const bulksOf = (ctx) => ctx.bulks || (ctx.bulk ? [ctx.bulk] : []);
+
+  // The corner button says what it will do on this page ("Download all" on a profile).
+  function updateFab() {
+    if (!ui || !site) return;
+    let ctx = {};
+    try {
+      ctx = site.context() || {};
+    } catch (e) {}
+    const job = BD.job;
+    const running = job && (job.status === 'running' || job.status === 'starting');
+    const label = running ? 'Downloading...' : bulksOf(ctx).length ? 'Download all' : ctx.single ? 'Download' : '';
+    if (ui.fabLabel === label) return;
+    ui.fabLabel = label;
+    ui.fab.innerHTML = ICON + (label ? '<span>' + label + '</span>' : '');
+    ui.fab.classList.toggle('wide', !!label);
+    clampFab();
+    positionPanel();
+  }
+
+  function onOver(e) {
+    if (!site || !ui) return;
+    const path = e.composedPath();
+    if (path.includes(ui.host)) {
+      clearTimeout(hideT);
+      return;
+    }
+    let t = null;
+    try {
+      t = site.detectTarget(path, e);
+    } catch (err) {}
+    if (!t) return scheduleHide();
+    clearTimeout(hideT);
+    if (!cur || cur.el !== t.el) setBtn('idle');
+    cur = t;
+    place();
+  }
+  function scheduleHide() {
+    clearTimeout(hideT);
+    hideT = setTimeout(hideBtn, 350);
+  }
+  function hideBtn() {
+    cur = null;
+    if (ui) ui.hb.style.display = ui.pb.style.display = 'none';
+  }
+  function place() {
+    if (!ui) return;
+    if (!cur || !cur.el.isConnected) return hideBtn();
+    const r = cur.el.getBoundingClientRect();
+    if (r.bottom < 50 || r.top > innerHeight - 20 || r.width < 60 || r.height < 60) return hideBtn();
+    const top = Math.min(Math.max(r.top, 0) + 10 + (cur.dy || 0), innerHeight - 50);
+    // cur.maxWidth: for very wide rows (old Reddit) keep the button near the content instead of at the far right edge
+    const rightEdge = cur.maxWidth ? Math.min(r.right, r.left + cur.maxWidth) : r.right;
+    const left = Math.max(cur.corner === 'left' ? Math.max(r.left, 0) + 10 : Math.min(rightEdge, innerWidth) - 50, 4);
+    ui.hb.style.display = 'flex';
+    ui.hb.style.top = top + 'px';
+    ui.hb.style.left = left + 'px';
+    // the preview button sits beside the download button (towards the inside of the item)
+    if (cur.preview) {
+      ui.pb.style.display = 'flex';
+      ui.pb.style.top = top + 'px';
+      ui.pb.style.left = Math.max(cur.corner === 'left' ? left + 44 : left - 44, 4) + 'px';
+    } else ui.pb.style.display = 'none';
+  }
+  function setBtn(state) {
+    if (!ui) return;
+    ui.hb.className = 'hb' + (state === 'err' ? ' err' : state === 'ok' ? ' ok' : '');
+    if (state === 'busy') ui.hb.replaceChildren(h('div', { class: 'spin' }));
+    else ui.hb.innerHTML = state === 'ok' ? CHECK : state === 'err' ? CROSS : ICON;
+  }
+  let toastT = 0;
+  function toast(text, bad) {
+    if (!ui) return;
+    ui.toast.textContent = text;
+    ui.toast.className = 'toast show' + (bad ? ' bad' : '');
+    clearTimeout(toastT);
+    toastT = setTimeout(() => (ui.toast.className = 'toast'), bad ? 6000 : 4000);
+  }
+  BD.toast = toast;
+
+  async function downloadTarget(t) {
+    setBtn('busy');
+    try {
+      let post = await site.resolve(t.ref);
+      if (post && post.variants) post = await BD.chooseVariant(post); // RedGIFs: saves the quality from Settings (HD by default)
+      if (!post || !post.files.length) throw new Error('No downloadable media found here.');
+      const res = await BD.saveFiles(post);
+      if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
+      if (res.stop) throw new Error(res.stop);
+      if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
+      setBtn('ok');
+      toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (res.failed ? ` (${res.failed} failed)` : '') + (post.notice ? ' - ' + post.notice : ''));
+    } catch (e) {
+      setBtn('err');
+      toast(e.message || String(e), true);
+    }
+    setTimeout(() => cur && setBtn('idle'), 2500);
+  }
+
+  // The preview button: open the player (HD/SD, sound, proxy button) for what is under the cursor, and save the pick.
+  async function previewTarget(t) {
+    if (ui) ui.pb.classList.add('busy');
+    try {
+      let post = await site.resolve(t.ref);
+      if (!post.variants) {
+        const f = post.files.find((x) => /\.(mp4|webm|mov)(\?|$)/i.test(x.url) || /\.(mp4|webm|mov)$/i.test(x.name || ''));
+        if (!f) throw new Error('Nothing to preview here (no video).');
+        post.variants = [{ key: 'video', label: 'Video', url: f.url, name: f.name }];
+      }
+      if (ui) ui.pb.classList.remove('busy');
+      const choice = await BD.previewVideo(post);
+      if (!choice) return;
+      if (choice.remember) await BD.saveSetting({ redgifsQuality: choice.key === 'sd' ? 'sd' : 'hd' }).catch(() => {});
+      post = BD.applyChoice(post, choice);
+      const res = await BD.saveFiles(post);
+      if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
+      if (res.stop) throw new Error(res.stop);
+      if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
+      toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (post.notice ? ' - ' + post.notice : ''));
+    } catch (e) {
+      toast(e.message || String(e), true);
+    } finally {
+      if (ui) ui.pb.classList.remove('busy');
+    }
+  }
+  BD.previewTarget = previewTarget;
+
+  // (older in-page player below)
+  // Preview a video in a player and pick HD or SD. Resolves { key, blob?, remember } or null if cancelled.
+  // In-page fallback player (used only if the extension-owned player can't be shown). The host page's security rules may
+  // block video from other servers here, which is why the extension player below is preferred.
+  const previewInPage = function (post) {
+    return new Promise((resolve) => {
+      if (!ui) return resolve({ key: post.variants[0].key });
+      const vs = post.variants;
+      let current = vs[0];
+      const blobs = {}; // key -> { blob, via } when a proxy was needed
+      const video = h('video', { controls: '', loop: '', playsinline: '' });
+      const note = h('div', { class: 'mut' }, '');
+      const audioNote = post.hasAudio === true ? 'This clip has sound.' : post.hasAudio === false ? 'This clip has no audio track (RedGIFs lists it as silent).' : '';
+      const chips = h('div', { class: 'chips' });
+      const remember = h('input', { type: 'checkbox', checked: '' }); // on by default
+      const dl = h('button', { class: 'act primary' }, '');
+      const objUrls = [];
+      const finish = (val) => {
+        clearTimeout(stall);
+        objUrls.forEach((u) => URL.revokeObjectURL(u));
+        video.pause();
+        video.removeAttribute('src');
+        modal.remove();
+        resolve(val);
+      };
+      let stall = 0;
+      function play() {
+        const t = video.currentTime || 0;
+        // geo-blocked hosts often never answer: if nothing has loaded after 8s, treat it as an error and try the proxy
+        clearTimeout(stall);
+        stall = setTimeout(() => {
+          if (video.readyState < 2 && !blobs[current.key]) video.dispatchEvent(new Event('error'));
+        }, 8000);
+        video.addEventListener('loadeddata', () => clearTimeout(stall), { once: true });
+        let src = current.url;
+        if (blobs[current.key]) {
+          src = URL.createObjectURL(blobs[current.key].blob);
+          objUrls.push(src);
+        }
+        video.src = src;
+        video.addEventListener('loadedmetadata', () => { try { video.currentTime = t; } catch (e) {} }, { once: true });
+        // play with sound (this dialog opens from your click); if the browser refuses, play muted - use the speaker icon
+        video.muted = false;
+        video.play().catch(() => {
+          video.muted = true;
+          if (!note.textContent) note.textContent = (audioNote ? audioNote + ' ' : '') + 'Playing muted - use the speaker icon on the player to hear it.';
+          video.play().catch(() => {});
+        });
+        chips.replaceChildren(
+          ...vs.map((v) =>
+            h('button', { class: 'chip' + (v.key === current.key ? ' on' : ''), onclick: () => { current = v; play(); } }, v.label)
+          )
+        );
+        dl.firstChild && dl.firstChild.remove();
+        dl.append('Download ' + current.label);
+      }
+      video.addEventListener('error', async () => {
+        if (blobs[current.key]) return;
+        const key = current.key;
+        note.textContent = 'Could not load it directly (blocked?) - trying a free proxy...';
+        try {
+          const r = await BD.fetchBlob(current.url, { proxy: true });
+          blobs[key] = r;
+          note.textContent = r.via ? `Loaded through the free proxy ${r.via} (the proxy operator can see this video link).` : '';
+          if (current.key === key) play();
+        } catch (e) {
+          note.textContent = 'Preview unavailable (' + (e.message || e) + '). You can still pick a quality and download.';
+        }
+      });
+      dl.addEventListener('click', () => finish({ key: current.key, blob: blobs[current.key] && blobs[current.key].blob, remember: remember.checked }));
+      const modal = h(
+        'div',
+        { class: 'modal' },
+        h(
+          'div',
+          { class: 'card' },
+          h('h3', {}, post.title || 'Preview'),
+          video,
+          chips,
+          audioNote ? h('div', { class: 'mut' }, audioNote + ' If a quality has no sound, try the other one (HD is the full file).') : null,
+          note,
+          dl,
+          h('label', { class: 'chk' }, remember, 'Remember my choice (change it later in the BinDown toolbar popup)'),
+          h('button', { class: 'act', onclick: () => finish(null) }, 'Cancel')
+        )
+      );
+      modal.addEventListener('click', (e) => e.target === modal && finish(null));
+      ui.root.append(modal);
+      play();
+    });
+  };
+
+  // Preview a video and pick a quality. Plays inside an extension-owned player (an iframe of the extension's own page), so
+  // the site's security rules can't block the video and the fetch isn't limited by the site's CORS rules.
+  // Resolves { key, blob?, remember } or null if cancelled.
+  BD.previewVideo = function (post) {
+    return new Promise((resolve) => {
+      if (!ui) return resolve({ key: post.variants[0].key });
+      if (ui.root.querySelector('.modal')) return resolve(null); // a preview is already open: don't stack a second one
+      let src;
+      try {
+        src = api.runtime.getURL('player/player.html');
+      } catch (e) {
+        return resolve(previewInPage(post));
+      }
+      const frame = h('iframe', { src, allow: 'autoplay; fullscreen', class: 'pframe' });
+      const modal = h('div', { class: 'modal' }, h('div', { class: 'card wide' }, frame));
+      let ready = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        modal.remove();
+      };
+      // the player page didn't answer (blocked by the site / unsupported): use the in-page player instead
+      const timer = setTimeout(() => {
+        if (!ready) {
+          cleanup();
+          resolve(previewInPage(post));
+        }
+      }, 3500);
+      function onMsg(e) {
+        const d = e.data;
+        if (!d || d.__bindownPlayer !== 1 || e.source !== frame.contentWindow) return;
+        if (d.type === 'ready') {
+          ready = true;
+          clearTimeout(timer);
+          frame.contentWindow.postMessage(
+            { __bindownPlayer: 2, type: 'init', title: post.title, hasAudio: post.hasAudio, variants: post.variants.map((v) => ({ key: v.key, label: v.label, url: v.url, name: v.name })) },
+            '*'
+          );
+        } else if (d.type === 'choose') {
+          if (!post.variants.some((v) => v.key === d.key)) return; // only qualities we offered
+          const blob = d.blob instanceof Blob && d.blob.size < 300 * 1024 * 1024 ? d.blob : null;
+          cleanup();
+          resolve({ key: d.key, blob, remember: !!d.remember });
+        } else if (d.type === 'cancel') {
+          cleanup();
+          resolve(null);
+        }
+      }
+      window.addEventListener('message', onMsg);
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+          cleanup();
+          resolve(null);
+        }
+      });
+      ui.root.append(modal);
+    });
+  };
+
+  function openPanel(open) {
+    panelOpen = open;
+    if (!ui) return;
+    ui.panel.classList.toggle('open', open);
+    if (open) {
+      render();
+      positionPanel();
+    }
+  }
+  BD.openPanel = openPanel;
+
+  function render() {
+    if (!ui || !panelOpen) return;
+    // don't rebuild the panel under the user's hands while they are typing in a form
+    if (!BD.job && ui.panel.contains(ui.root.activeElement) && ui.root.activeElement && /INPUT|TEXTAREA|SELECT/.test(ui.root.activeElement.tagName)) return;
+    const p = ui.panel;
+    const body = [];
+    const job = BD.job;
+    ui.fab.classList.toggle('busy', !!job && (job.status === 'running' || job.status === 'starting'));
+    updateFab();
+    body.push(
+      h('div', { class: 'hd' }, h('b', {}, 'BinDown'), h('span', { class: 'site' }, site.label), h('button', { class: 'x', title: 'Close', onclick: () => openPanel(false) }, '×'))
+    );
+    if (job) body.push(...renderJob(job));
+    else body.push(...renderContext());
+    p.replaceChildren(...body);
+    positionPanel();
+  }
+
+  function renderBulk(bulk) {
+    const out = [];
+    const id = bulk.id || bulk.label;
+    const vals = (BD.formValues[id] = BD.formValues[id] || {});
+    const opts = bulk.options || [];
+    const rows = [];
+    const refresh = () => rows.forEach(({ o, row }) => (row.style.display = !o.showIf || o.showIf(vals) ? '' : 'none'));
+    for (const o of opts) {
+      if (vals[o.key] === undefined) vals[o.key] = typeof o.default === 'function' ? o.default() : o.default !== undefined ? o.default : '';
+      let ctl;
+      if (o.type === 'select') {
+        ctl = h('select', { class: 'fld' }, o.options.map((x) => h('option', { value: x.value }, x.label)));
+        ctl.value = vals[o.key];
+      } else if (o.type === 'textarea') {
+        ctl = h('textarea', { class: 'fld', placeholder: o.placeholder || '' });
+        ctl.value = vals[o.key];
+      } else {
+        ctl = h('input', { class: 'fld', type: o.type === 'number' ? 'number' : 'text', placeholder: o.placeholder || '' });
+        ctl.value = vals[o.key];
+      }
+      const upd = () => {
+        vals[o.key] = ctl.value;
+        refresh();
+      };
+      ctl.addEventListener('input', upd);
+      ctl.addEventListener('change', upd);
+      const row = h('div', {}, h('label', { class: 'lb' }, o.label), ctl, o.hint ? h('div', { class: 'mut' }, o.hint) : null);
+      rows.push({ o, row });
+      out.push(row);
+    }
+    refresh();
+    const known = h('small', {}, bulk.hint || 'Saves into a folder named after the profile. Already-downloaded posts are skipped.');
+    out.push(h('button', { class: 'act' + (opts.length ? ' primary' : ''), onclick: () => runBulk(bulk, vals) }, bulk.label, known));
+    if (bulk.platform)
+      send({ type: 'bd:getDone', platform: bulk.platform, owner: U.key(bulk.owner) })
+        .then((a) => {
+          if (a && a.length) known.textContent = `${a.length} posts already downloaded - they will be skipped.`;
+        })
+        .catch(() => {});
+    if (bulk.warn) out.push(h('div', { class: 'mut' }, bulk.warn));
+    return out;
+  }
+
+  function renderContext() {
+    const out = [];
+    let ctx = {};
+    try {
+      ctx = site.context() || {};
+    } catch (e) {}
+    if (ctx.single)
+      out.push(h('button', { class: 'act primary', onclick: () => downloadTarget({ ref: ctx.single.ref }) }, ctx.single.label, h('small', {}, ctx.single.hint || 'Downloads all photos/videos in it')));
+    if (ctx.preview)
+      out.push(h('button', { class: 'act', onclick: () => previewTarget({ ref: ctx.preview.ref }) }, ctx.preview.label || 'Preview (watch it, choose HD or SD)', h('small', {}, ctx.preview.hint || 'Plays it with sound first; then download the quality you pick')));
+    for (const a of ctx.actions || []) {
+      out.push(
+        h(
+          'button',
+          {
+            class: 'act',
+            onclick: async () => {
+              try {
+                await a.run();
+              } catch (e) {
+                toast(e.message || String(e), true);
+              }
+              render();
+            },
+          },
+          typeof a.label === 'function' ? a.label() : a.label,
+          a.hint ? h('small', {}, a.hint) : null
+        )
+      );
+    }
+    const bulks = bulksOf(ctx);
+    bulks.forEach((b, i) => {
+      if (i || ctx.single) out.push(h('div', { class: 'sec' }));
+      out.push(...renderBulk(b));
+    });
+    if (bulks.length)
+      out.push(
+        h(
+          'div',
+          { class: 'mut' },
+          BD.fs && BD.fs.supported
+            ? 'You will be asked once to pick a folder (a new empty one, not Downloads/Documents itself). After that everything saves silently in the background.'
+            : "Saves to your Downloads folder. For hands-free saving, turn off 'Ask where to save each file' in your browser's download settings."
+        )
+      );
+    if (!ctx.single && !bulks.length && !(ctx.actions || []).length) out.push(h('div', { class: 'mut' }, (site.emptyHint || 'Hover over a photo or video and click the round download button.') + `  (BinDown sees this page as: ${location.pathname})`));
+    else out.push(h('div', { class: 'mut' }, 'Tip: you can also hover over any post and click the round button.'));
+    return out;
+  }
+
+  function renderJob(job) {
+    const s = job.stats;
+    const active = job.status === 'running' || job.status === 'starting';
+    const out = [];
+    out.push(h('div', {}, h('b', {}, job.title || 'Download all')));
+    const pct = s.total ? Math.min(100, Math.round((s.seen / s.total) * 100)) : null;
+    const fill = h('div', { class: 'fill' });
+    if (pct != null || !active) fill.style.width = (job.status === 'finished' ? 100 : pct || 0) + '%';
+    out.push(h('div', { class: 'bar' + (pct == null && active ? ' ind' : '') }, fill));
+    out.push(
+      h('div', {}, s.total ? `${s.seen} / ${s.total} posts (${pct}%)` : `${s.seen} posts checked`),
+      h('div', { class: 'mut' }, `${s.files} files saved · ${s.done} new posts · ${s.skipped} skipped (already had)` + (s.dupes ? ` · ${s.dupes} repeat files skipped (same media in another post)` : '') + ` · ${s.failed} failed`)
+    );
+    if (job.folder || job.where) out.push(h('div', { class: 'mut' }, 'Saving to: ' + (job.where || 'Downloads/') + (job.folder || '')));
+    if (job.status === 'starting') out.push(h('div', { class: 'mut' }, 'Starting...'));
+    if (active && job.step) out.push(h('div', { class: 'mut' }, 'Step: ' + job.step));
+    if (job.status === 'running' && job.paused) out.push(h('div', { class: 'mut' }, 'Paused'));
+    if (job.note) out.push(h('div', { class: 'mut' }, job.note));
+    if (job.status === 'finished') out.push(h('div', { class: 'good' }, 'Done.'));
+    if (job.status === 'cancelled' && !job.fatal) out.push(h('div', { class: 'mut' }, 'Cancelled. Run again to continue where you left off.'));
+    if (job.fatal) out.push(h('div', { class: 'bad' }, 'Stopped: ' + job.fatal + ' - run again later to continue.'));
+    if (job.errors.length) out.push(h('div', { class: 'log' }, job.errors.slice(-6).map((e) => h('div', {}, e))));
+    const row = h('div', { class: 'row' });
+    if (active) {
+      row.append(
+        h('button', { class: 'act', onclick: () => ((job.paused = !job.paused), render()) }, job.paused ? 'Resume' : 'Pause'),
+        h(
+          'button',
+          {
+            class: 'act',
+            onclick: () => {
+              job.cancelled = true;
+              send({ type: 'bd:abort' }).catch(() => {}); // also stops files already queued in the background
+              render();
+            },
+          },
+          'Cancel'
+        )
+      );
+    } else row.append(h('button', { class: 'act', onclick: () => ((BD.job = null), render()) }, 'Close'));
+    out.push(row);
+    return out;
+  }
+
+  /* ------------------------------------------------------------- registration */
+  BD.register = function (s) {
+    BD.sites[s.platform] = s;
+    if (typeof document === 'undefined') return; // unit tests
+    site = s;
+    const init = () => {
+      if (!ui) buildUI();
+      else applyFab();
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+    else init();
+  };
+
+  // helper for sites: biggest <img>/<video> under the cursor
+  BD.mediaAt = function (e, min) {
+    min = min || 200;
+    for (const el of document.elementsFromPoint(e.clientX, e.clientY)) {
+      if ((el.tagName === 'IMG' || el.tagName === 'VIDEO') && el.getBoundingClientRect().width >= min) return el;
+    }
+    return null;
+  };
+})(globalThis);

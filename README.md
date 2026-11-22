@@ -1,0 +1,95 @@
+# BinDown
+
+Browser extension (Chrome + Firefox, Manifest V3) that downloads media from Instagram, Facebook, Pinterest, Reddit and RedGIFs.
+Plain JavaScript, no dependencies. Nothing is sent to any server other than the sites themselves.
+
+## Build and install (debug mode)
+
+```bash
+python scripts/build.py          # -> dist/chrome and dist/firefox  (add --zip for store-ready zips)
+```
+
+- **Chrome / Edge:** `chrome://extensions` -> Developer mode -> *Load unpacked* -> `dist/chrome`
+- **Firefox:** `about:debugging#/runtime/this-firefox` -> *Load Temporary Add-on* -> `dist/firefox/manifest.json`
+
+Reload the extension and refresh the site tab after every rebuild. Log in to the sites in the same browser; BinDown uses your session.
+
+## Using it
+
+- **One item:** hover over a post / reel / story / pin / video and click the round teal button (top-right of the item).
+- **Panel:** the teal button at the bottom-right of every supported page opens the BinDown panel with options for the current page.
+- **Download all (Instagram and Facebook):** open a profile -> panel -> *Download all*. A progress bar shows posts done, files saved, skipped, failed; you can pause or cancel.
+  Files go to `Downloads/BinDown/<username>/`. Run it again any time: posts already downloaded are skipped, nothing is deleted or overwritten
+  (name clashes get a numeric suffix). The "already downloaded" list lives in the extension (toolbar icon -> *Download history*, where you can clear a profile to force a full re-download).
+- Toolbar icon -> settings: root folder name, parallel downloads, delay between Instagram pages.
+
+## What works, and how
+
+| Site | Single item | Download all | Method |
+|---|---|---|---|
+| Instagram | posts, carousels, reels, stories | yes (whole profile, paged, rate-limit aware) | watches the data Instagram's own page loads (a small page-world hook), falls back to the post's embed page, and pages a profile by replaying the page's own GraphQL request with each new cursor. Nothing here depends on Instagram's rotating query ids. |
+| Facebook | photos, videos, reels, posts, stories | yes, experimental (scrolls the page) | a page-world hook learns the media addresses from Facebook's own GraphQL responses, and repeats the page's own photo/video request for other ids. Facebook changes often, so this is the most likely thing to need updates. |
+| Pinterest | images, GIFs, video pins, idea pins | - | PinResource API, falls back to `og:image` upgraded to `/originals/` |
+| Reddit | images, galleries, GIFs, v.redd.it videos, RedGIFs links | - | the post's `.json` |
+| RedGIFs | videos (HD) | - | RedGIFs API via the background script |
+
+## Reposts, retweets and duplicates
+
+In "Download all" (Reddit, X, Pinterest, RedGIFs) the same picture or video is saved **only once**, even when many posts contain it (a reposted Reddit GIF, a retweeted video, a repin). It recognises the media itself (Reddit/imgur/Twitter/Pinterest media ids, RedGIFs id + quality), remembers across runs, and still marks the repeat post as done. Toggle it, or clear the memory, in the toolbar popup. A single click on a post always saves what you asked for.
+
+## X (Twitter)
+
+- Hover a post's photo/video -> round button (original-size photos, best-quality mp4 for videos/GIFs). A retweet saves the original's media.
+- Profile -> **Download all media**: scans the Media tab (or the Posts tab, optionally including retweets) by scrolling for you; you must be logged in, and X only exposes roughly the latest 3,000 posts of a timeline.
+- Profile -> **Public timeline (no login needed)**: X's public embedded timeline, the latest ~100 posts with media; if X is blocked/geo-restricted for you it retries via the free proxies. Single posts the page can't load use the same public route.
+- Proxies are used **only for public, login-free requests**. Your logged-in X session is never sent through a proxy, so it can't leak. Free proxies are unreliable (on my test network every default one failed), so you can edit the list in the popup.
+
+## Two buttons on videos: Download and Preview
+
+On videos / GIFs / RedGIFs posts a purple **play** button sits next to the teal **download** button. *Download* only downloads (the quality set in the toolbar popup, HD by default). *Preview* opens BinDown's own player (an extension page, so the site's security rules can't block the video): it plays with sound, shows HD/SD, tells you why a video can't load if it can't, has a **Load through a free proxy** button, and downloads the quality you pick.
+
+## Firefox: allow the sites
+
+Firefox keeps access to new sites switched off until you allow it. After loading/reloading the add-on: `about:addons` -> BinDown -> **Permissions** tab -> turn on "Access your data for sites in the x.com domain" (and twitter.com, plus any other site that shows no button).
+
+## RedGIFs: sound, and when RedGIFs is blocked
+
+- The preview now plays with sound and says whether the clip has an audio track. If one quality is silent, try the other (HD is the full file).
+- If RedGIFs can't be reached, BinDown falls back to **Reddit's own copy** of the video (hosted by Reddit): it works when only RedGIFs is blocked, but is usually lower quality and silent, and it tells you when it used it.
+- Reddit-hosted videos (v.redd.it) still come as a video file plus a separate `_audio` file; merge them with ffmpeg for one file with sound.
+
+## The corner button
+
+It sits where it covers the least on each site (Instagram/Pinterest: right edge, mid-height; Facebook/Reddit: bottom-left; WhatsApp: under the chat header). **Drag it anywhere** and it remembers; **double-click it** to put it back.
+
+## RedGIFs blocked on your network?
+
+Toolbar icon -> **Open the RedGIFs link downloader**: paste a link, preview, save HD or SD. It talks to RedGIFs' API directly (often reachable even when the website is blocked) and falls back to the free proxies in the settings.
+
+## More features
+
+- **Instagram stories:** open a story, then *Download this story* or *Download all stories from @user* (saves every story the viewer has loaded).
+- **Facebook:** *Download all posts* walks every post on a profile/page one by one; stories: *Download this story*, or *Auto-save every story as it plays*.
+- **WhatsApp Web (web.whatsapp.com):** hover a status/photo/video, or turn on *Auto-save every status as it plays*. Untested against a real account.
+- **Pinterest:** open a board -> *Download whole board* (original size, resumes, skips what you have).
+- **Reddit:** the panel has a form: subreddits and/or profiles (several at once, done one by one), sort (hot/new/top/rising/controversial), time range for top/controversial, how many posts (`100`, `10%` of the listing, or `all`), minimum score. Posts with no media are ignored. Reddit lists at most ~1000 posts per sort.
+- **RedGIFs** (also inside Reddit posts): a player previews the video and you pick **HD or SD** (tick *Remember my choice*, or set it in the toolbar popup). In bulk Reddit jobs RedGIFs use HD (or SD if you set that). If RedGIFs can't be reached directly, BinDown retries through the **free proxies** listed in the popup (they see the RedGIFs address you request, not your accounts; free proxies are unreliable and may not pass the API's auth header).
+
+## Limits to know about
+
+- **Folder choice:** browser extensions can only write inside the browser's Downloads folder, so BinDown creates `Downloads/<root>/<username>/`. To change where that is, change the browser's download location (Chrome: Settings -> Downloads; Firefox: Settings -> Files and Applications).
+- **Reddit videos** are served as separate video and audio streams. BinDown saves both (`name.mp4` and `name_audio.mp4`); merge with `ffmpeg -i v.mp4 -i v_audio.mp4 -c copy out.mp4` if you want one file.
+- **Download all** runs from the open tab: closing it stops the job, but re-running resumes where it left off. Keep the Facebook tab visible while it scrolls.
+- Instagram may rate-limit large profiles (HTTP 429). BinDown backs off and retries; if it stops, run it again later.
+- Bulk-downloading other people's content may breach the sites' terms and the owners' copyright; use it for your own or permitted content.
+
+## Layout
+
+```
+src/background.js        downloads queue, "already downloaded" store, cross-origin fetch
+src/content/core.js      hover button, panel UI, progress, bulk runner
+src/content/sites/*.js   one file per site (detectTarget / resolve / context)
+src/popup/               settings + history
+scripts/build.py         makes dist/chrome and dist/firefox (the only difference is the manifest background + gecko id)
+test/test.html           open via any static server; runs the parser and bulk-runner checks
+```

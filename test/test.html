@@ -1,0 +1,344 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>BinDown tests</title>
+<style>body{font:14px monospace;padding:20px;background:#f8fafc}.ok{color:#15803d}.bad{color:#b91c1c;font-weight:bold}</style></head>
+<body><h3>BinDown tests</h3><div id="out"></div>
+<div style="height:600px;background:#ddd;margin-top:20px;padding:10px">Fake page content (hover test area)</div>
+<script>
+/* Stub the extension APIs the content scripts use. */
+window.calls = [];
+// the folder picker is native UI: by default the tests simulate "dialog closed" so they exercise the Downloads path
+window.showDirectoryPicker = async () => { throw new DOMException('closed', 'AbortError'); };
+window.store = { 'done': ['1', '2', '3'], media: new Set() };
+window.fetchTextReply = '';
+window.fetchJsonReply = null;
+globalThis.chrome = {
+  runtime: { sendMessage: async (m) => {
+    calls.push(m);
+    if (m.type === 'bd:getDone') return store.done;
+    if (m.type === 'bd:sleep') return {};
+    if (m.type === 'bd:mediaSeen') return (m.keys || []).filter(k => store.media.has(k));
+    if (m.type === 'bd:mediaMark') { (m.keys || []).forEach(k => store.media.add(k)); return {}; }
+    if (m.type === 'bd:markDone') return {};
+    if (m.type === 'bd:imgSeen') { const P = BinDown.phash, st = (window.imgStore = window.imgStore || []); const i = st.findIndex(x => P.similar(m.item, x)); if (i >= 0 && !P.better(m.item, st[i])) return 'dup'; if (i >= 0) st[i] = m.item; else st.push(m.item); return i >= 0 ? 'better' : 'new'; }
+    if (m.type === 'bd:imgForget') { window.imgStore = (window.imgStore || []).filter(x => !(m.names || []).includes(x.name)); return {}; }
+    if (m.type === 'bd:fetchText') return window.fetchTextReply;
+    if (m.type === 'bd:fetchJson' && window.fetchJsonReply) { const r = window.fetchJsonReply(m); if (r instanceof Error) return { error: r.message }; return r; }
+    if (m.type === 'bd:download' && !window.dialogMode) (m.files || []).forEach(f => f.key && store.media.add(f.key)); // the real background remembers saved media
+    if (m.type === 'bd:download' && window.dialogMode) return { ok: 0, failed: 1, errors: ['USER_CANCELED'], dir: 'x', canceled: true };
+    if (m.type === 'bd:download') { store.done.push(m.record && m.record.id); return { ok: m.files.length, failed: 0, errors: [], dir: 'BinDown/' + m.folder }; }
+    return {};
+  } },
+  storage: { local: { get: async () => ({}) } },
+};
+</script>
+<script src="../src/content/core.js"></script>
+<script src="../src/content/fs.js"></script>
+<script src="../src/content/common/redgifs.js"></script>
+<script src="../src/content/sites/instagram-extract.js"></script>
+<script src="../src/content/sites/instagram.js"></script>
+<script src="../src/content/sites/facebook-extract.js"></script>
+<script src="../src/content/sites/facebook.js"></script>
+<script src="../src/content/sites/pinterest.js"></script>
+<script src="../src/content/sites/reddit.js"></script>
+<script src="../src/content/sites/twitter-extract.js"></script>
+<script src="../src/content/sites/twitter.js"></script>
+<script src="../src/content/sites/redgifs.js"></script>
+<script src="../src/content/phash.js"></script>
+<script src="../src/content/sites/bdsmlr.js"></script>
+<script>
+const BD = BinDown, out = document.getElementById('out');
+const results = [];
+function eq(name, a, b) {
+  const ok = JSON.stringify(a) === JSON.stringify(b);
+  results.push(ok);
+  out.insertAdjacentHTML('beforeend', `<div class="${ok ? 'ok' : 'bad'}">${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : ' got ' + JSON.stringify(a) + ' want ' + JSON.stringify(b)}</div>`);
+}
+
+/* Instagram */
+const IG = BD.sites.instagram.__test;
+// extractor: finds media anywhere in a GraphQL-shaped response, trims it, ignores carousel children
+const gq = { data: { xdt_api__v1__feed__user_timeline_graphql_connection: { page_info: { has_next_page: true, end_cursor: 'abc' },
+  edges: [{ node: { code: 'Cone', pk: '1', taken_at: 1700000000, user: { username: 'natgeo', pk: 9, junk: 'x' }, comments: [{ code: 'no', pk: 5 }],
+    image_versions2: { candidates: [{ url: 'https://scontent.cdninstagram.com/a.jpg', width: 1080, height: 1080 }] } } },
+    { node: { code: 'Ctwo', pk: '2', taken_at: 1700000100, user: { username: 'natgeo' }, carousel_media: [{ pk: '21', image_versions2: { candidates: [{ url: 'https://scontent.cdninstagram.com/b.jpg', width: 1 }] } }] } }] } } };
+const found = __BDIG.extract(gq);
+eq('IG extract finds 2 posts, no children/comments', found.map(f => f.code), ['Cone', 'Ctwo']);
+eq('IG extract trims', [found[0].user, 'junk' in found[0], found[0].image_versions2.candidates[0]], [{ username: 'natgeo' }, false, { url: 'https://scontent.cdninstagram.com/a.jpg', width: 1080 }]);
+eq('IG connection finder', __BDIG.connection(gq).page_info.end_cursor, 'abc');
+eq('IG rejects non-CDN urls', IG.mediaFromItem({ code: 'X1', taken_at: 1, image_versions2: { candidates: [{ url: 'https://evil.example/a.jpg', width: 9 }] } }).files.length, 0);
+eq('IG codeFromPath post', IG.codeFromPath('/p/Cabc_123-x/'), 'Cabc_123-x');
+eq('IG codeFromPath user-prefixed reel', IG.codeFromPath('/someone/reel/DEF456ghi/'), 'DEF456ghi');
+eq('IG profile', IG.profileFromPath('/natgeo/'), 'natgeo');
+eq('IG profile reels tab', IG.profileFromPath('/natgeo/reels/'), 'natgeo');
+eq('IG profile reserved', IG.profileFromPath('/explore/'), null);
+eq('IG profile without trailing slash', [IG.profileFromPath('/natgeo'), IG.profileFromPath('/natgeo/reels'), IG.profileFromPath('/p/abc/')], ['natgeo', 'natgeo', null]);
+eq('IG story', IG.storyFromPath('/stories/natgeo/3333/'), { username: 'natgeo', storyId: '3333' });
+const carousel = { code: 'Cabc', taken_at: 1700000000, user: { username: 'natgeo' }, carousel_media: [
+  { image_versions2: { candidates: [{ url: 'https://x/small.jpg?a=1', width: 100 }, { url: 'https://x/big.jpg?a=1', width: 1080 }] } },
+  { image_versions2: { candidates: [{ url: 'https://x.cdninstagram.com/t.jpg', width: 1080 }] }, video_versions: [{ url: 'https://x.cdninstagram.com/v_lo.mp4', width: 400 }, { url: 'https://x.cdninstagram.com/v_hi.mp4?z=1', width: 720 }] } ] };
+carousel.carousel_media[0].image_versions2.candidates = [{ url: 'https://x.cdninstagram.com/small.jpg?a=1', width: 100 }, { url: 'https://x.cdninstagram.com/big.jpg?a=1', width: 1080 }];
+const post = IG.mediaFromItem(carousel);
+eq('IG carousel files', post.files.map(f => [f.url, f.name.replace(/^\d{4}-\d\d-\d\d_/, '')]), [['https://x.cdninstagram.com/big.jpg?a=1', 'Cabc_1of2.jpg'], ['https://x.cdninstagram.com/v_hi.mp4?z=1', 'Cabc_2of2.mp4']]);
+{ // carousel of 12 pads numbers so they sort
+  const big = { code: 'Zbig', taken_at: 1, image_versions2: { candidates: [] }, carousel_media: Array.from({ length: 12 }, (_, i) => ({ pk: String(i), image_versions2: { candidates: [{ url: `https://x.cdninstagram.com/p${i}.jpg`, width: 9 }] } })) };
+  const names = IG.mediaFromItem(big).files.map(f => f.name.replace(/^\d{4}-\d\d-\d\d_/, ''));
+  eq('IG carousel numbering is zero-padded', [names[0], names[11], names.slice().sort().join() === names.join()], ['Zbig_01of12.jpg', 'Zbig_12of12.jpg', true]);
+}
+eq('IG owner/folder', [post.owner, post.folder, post.id], ['natgeo', 'natgeo', 'Cabc']);
+
+/* Facebook */
+const FB = BD.sites.facebook.__test;
+eq('FB photo.php', FB.refFromHref('https://www.facebook.com/photo/?fbid=123&set=a.5'), { kind: 'photo', id: '123' });
+eq('FB reel', FB.refFromHref('https://www.facebook.com/reel/987654321'), { kind: 'video', id: '987654321' });
+eq('FB watch', FB.refFromHref('https://www.facebook.com/watch/?v=555'), { kind: 'video', id: '555' });
+eq('FB user video', FB.refFromHref('https://www.facebook.com/someone/videos/777/'), { kind: 'video', id: '777' });
+eq('FB photos path', FB.refFromHref('https://www.facebook.com/someone/photos/a.1/888/'), { kind: 'photo', id: '888' });
+eq('FB external', FB.refFromHref('https://example.com/photo/?fbid=1'), null);
+
+/* Pinterest */
+const PN = BD.sites.pinterest.__test;
+eq('Pin id', PN.idFromHref('/pin/12345/'), '12345');
+eq('Pin id slug', PN.idFromHref('/pin/cute-cat--98765/'), '98765');
+eq('Pin id non-numeric (shopping pin)', PN.idFromHref('/pin/e1_AfqPShwR-fJuiKbQ/'), 'e1_AfqPShwR-fJuiKbQ');
+eq('Pin id none', PN.idFromHref('/pinterest/boards/'), null);
+eq('Pin image orig', PN.filesFromPin({ images: { '236x': { url: 'https://i/236x/a.jpg', width: 236 }, orig: { url: 'https://i/originals/a.jpg' } } }, '1').map(f => [f.url, f.name]), [['https://i/originals/a.jpg', '1.jpg']]);
+eq('Pin video picks widest mp4', PN.filesFromPin({ videos: { video_list: { V_HLS: { url: 'https://v/hls/z.m3u8' }, V_480: { url: 'https://v/480p/z.mp4', width: 480 }, V_720: { url: 'https://v/720p/z.mp4', width: 720 } } } }, '2')[0].url, 'https://v/720p/z.mp4');
+eq('Pin HLS-only -> mp4 rendition', PN.pickVideo({ V: { url: 'https://v.pinimg.com/videos/mc/hls/q.m3u8' } }), 'https://v.pinimg.com/videos/mc/720p/q.mp4');
+
+/* Reddit */
+const RD = BD.sites.reddit.__test;
+const g = RD.filesFromData({ id: 'g1', title: 'My gallery!', subreddit: 'pics', is_gallery: true, gallery_data: { items: [{ media_id: 'a' }, { media_id: 'b' }] },
+  media_metadata: { a: { s: { u: 'https://preview.redd.it/a.jpg?x=1&amp;y=2' } }, b: { s: { gif: 'https://i.redd.it/b.gif' } } } });
+eq('Reddit gallery', g.files.map(f => f.url), ['https://preview.redd.it/a.jpg?x=1&y=2', 'https://i.redd.it/b.gif']);
+const v = RD.filesFromData({ id: 'v1', title: 'vid', subreddit: 'funny', is_video: true, media: { reddit_video: { fallback_url: 'https://v.redd.it/abc/DASH_720.mp4?source=fallback', has_audio: true } } });
+eq('Reddit video + audio candidates', v.files.map(f => [f.url, !!f.optional]), [['https://v.redd.it/abc/DASH_720.mp4', false], ['https://v.redd.it/abc/DASH_AUDIO_128.mp4', true], ['https://v.redd.it/abc/DASH_audio.mp4', true]]);
+eq('Reddit image', RD.filesFromData({ id: 'i1', title: 't', subreddit: 's', url_overridden_by_dest: 'https://i.redd.it/x.png' }).files[0].url, 'https://i.redd.it/x.png');
+eq('Reddit redgifs link', RD.filesFromData({ id: 'r1', subreddit: 's', url_overridden_by_dest: 'https://www.redgifs.com/watch/SomeName' }).redgif, 'somename');
+
+/* ---- Bulk runner end-to-end with a fake site: 10 posts, ids 1-3 already "downloaded" ---- */
+const fake = { platform: 'demo', label: 'Demo', detectTarget() { return null; }, resolve: async () => null,
+  context() { return { bulk: { label: 'Download all from @demo', platform: 'demo', owner: 'demo',
+    plan: async () => ({ title: '@demo', platform: 'demo', owner: 'demo', folder: 'demo', total: 10,
+      async *iterate(job) { for (let i = 1; i <= 10; i++) { await BD.util.sleepLocal(120); yield { id: String(i), getPost: async () => ({ platform: 'instagram', owner: 'demo', id: String(i), folder: 'demo', files: [{ url: 'u' + i, name: i + '.jpg' }, { url: 'v' + i, name: i + '.mp4' }] }) }; } } }) } }; } };
+BD.register(fake);
+document.addEventListener('DOMContentLoaded', () => {
+document.querySelector('#bindown-root').shadowRoot.querySelector('.fab').click();
+setTimeout(() => {
+  const root = document.querySelector('#bindown-root').shadowRoot;
+  root.querySelector('.act').click(); // start bulk
+}, 100);
+setTimeout(() => {
+  const dl = calls.filter(c => c.type === 'bd:download' && c.record);
+  eq('bulk skipped already-downloaded ids 1-3 (7 downloads)', dl.length, 7);
+  eq('bulk first downloaded id is 4', dl.map(c => c.record.id).sort((a,b)=>a-b)[0], '4');
+  eq('bulk job stats', [BD.job.stats.done, BD.job.stats.skipped, BD.job.stats.files, BD.job.status], [7, 3, 14, 'finished']);
+  out.insertAdjacentHTML('beforeend', `<h3 id="summary" class="${results.every(Boolean) ? 'ok' : 'bad'}">${results.filter(Boolean).length}/${results.length} passed</h3>`);
+  document.title = results.every(Boolean) ? 'ALL PASS' : 'FAILURES';
+}, 6000);
+});
+</script>
+<script>
+/* ---- new features ---- */
+(async () => {
+  const BD = BinDown, RD = BD.sites.reddit.__test, FB = BD.sites.facebook.__test, PN = BD.sites.pinterest.__test, IG = BD.sites.instagram.__test;
+  const noJob = { gate: async () => {}, errors: [] };
+  // Reddit: parsing
+  eq('Reddit targets', RD.parseTargets('r/pics, /r/aww/\nu/spez  https://www.reddit.com/user/bob/ , cats, r/pics, !!').map(t => t.kind + '/' + t.name), ['r/pics', 'r/aww', 'u/spez', 'u/bob', 'r/cats']);
+  eq('Reddit limit number', RD.parseLimit('100'), { n: 100 });
+  eq('Reddit limit percent', RD.parseLimit(' 10 % '), { pct: 10 });
+  eq('Reddit limit all', RD.parseLimit('all'), { all: true });
+  eq('Reddit sub top URL', RD.listingUrl('https://www.reddit.com', { kind: 'r', name: 'pics' }, 'top', 'month', ''), 'https://www.reddit.com/r/pics/top.json?limit=100&raw_json=1&t=month');
+  eq('Reddit hot has no t, with after', RD.listingUrl('https://www.reddit.com', { kind: 'r', name: 'pics' }, 'hot', 'week', 't3_x'), 'https://www.reddit.com/r/pics/hot.json?limit=100&raw_json=1&after=t3_x');
+  eq('Reddit user URL', RD.listingUrl('https://www.reddit.com', { kind: 'u', name: 'bob' }, 'new', 'week', ''), 'https://www.reddit.com/user/bob/submitted.json?sort=new&limit=100&raw_json=1');
+  // Reddit: bulk with a faked Reddit listing (2 pages): image, text post, low-score image, redgifs link, video
+  const mk = (id, extra) => ({ kind: 't3', data: Object.assign({ id, title: 'T' + id, subreddit: 'pics', score: 50 }, extra) });
+  const pages = { '': { data: { after: 'p2', children: [mk('a1', { url_overridden_by_dest: 'https://i.redd.it/a1.jpg' }), mk('a2', { selftext: 'hello', is_self: true }), mk('a3', { url_overridden_by_dest: 'https://i.redd.it/a3.jpg', score: 2 }), mk('a4', { url_overridden_by_dest: 'https://www.redgifs.com/watch/Funny' })] } },
+    p2: { data: { after: null, children: [mk('b1', { is_video: true, media: { reddit_video: { fallback_url: 'https://v.redd.it/z/DASH_480.mp4?x=1' } } }), mk('b2', { url_overridden_by_dest: 'https://i.redd.it/b2.png' }), mk('b3', { url_overridden_by_dest: 'https://i.redd.it/b3.png' }), mk('b4', { url_overridden_by_dest: 'https://i.redd.it/b4.png' })] } } };
+  const realFetch = window.fetch; const asked = [];
+  window.fetch = async (u, o) => { const s = String(u); const m = s.match(/\/(?:r|user)\/([^/]+)\/.*\.json.*?(?:[?&]after=([^&]+))?/); if (m && /\.json/.test(s)) { asked.push(s); const after = (s.match(/[?&]after=([^&]+)/) || [])[1] || ''; return new Response(JSON.stringify(pages[after] || pages['']), { status: 200 }); } return realFetch(u, o); };
+  const reddit = BD.sites.reddit.context().bulks[0];
+  const collect = async (vals) => { asked.length = 0; const plan = await reddit.plan(noJob, vals); const ids = []; for await (const e of plan.iterate(noJob)) ids.push(e.id); return { plan, ids }; };
+  let r = await collect({ targets: 'r/pics', sort: 'top', t: 'month', limit: '100', minScore: '10' });
+  eq('Reddit bulk: media only, score filter, both pages', r.ids, ['r_pics/a1', 'r_pics/a4', 'r_pics/b1', 'r_pics/b2', 'r_pics/b3', 'r_pics/b4']);
+  eq('Reddit bulk: requested page 1 and 2 with t=month', [asked.length, /t=month/.test(asked[0]), /after=p2/.test(asked[1])], [2, true, true]);
+  r = await collect({ targets: 'r/pics', sort: 'hot', limit: '3' });
+  eq('Reddit bulk: limit 3 stops early', r.ids.length, 3);
+  r = await collect({ targets: 'r/pics', sort: 'hot', limit: '50%' });
+  eq('Reddit bulk: 50% of 8 listed posts = first 4 -> their media posts', r.ids, ['r_pics/a1', 'r_pics/a3', 'r_pics/a4']);
+  r = await collect({ targets: 'r/pics, u/bob', sort: 'new', limit: '1' });
+  eq('Reddit bulk: several targets one by one', r.ids, ['r_pics/a1', 'u_bob/a1']);
+  let err = null; try { await reddit.plan(noJob, { targets: '' }); } catch (e) { err = e.message; }
+  eq('Reddit bulk: no target -> clear error', /at least one subreddit/.test(err), true);
+  window.fetch = realFetch;
+  // Reddit post with a RedGIFs link resolves via redgifs, others stay as files
+  eq('Reddit redgifs id', RD.filesFromData({ id: 'x', subreddit: 's', url_overridden_by_dest: 'https://redgifs.com/watch/AbcDef' }).redgif, 'abcdef');
+  // RedGIFs variants + quality pick
+  const vars = BD.redgifs.variantsFromGif({ urls: { hd: 'https://m.redgifs.com/x.mp4', sd: 'https://m.redgifs.com/x-mobile.mp4' } }, 'abc');
+  eq('RedGIFs variants', vars.map(v => [v.key, v.name]), [['hd', 'abc.mp4'], ['sd', 'abc_sd.mp4']]);
+  eq('pickVariant sd', BD.pickVariant({ variants: vars, files: [] }, 'sd').files, [{ url: 'https://m.redgifs.com/x-mobile.mp4', name: 'abc_sd.mp4' }]);
+  eq('pickVariant falls back to first', BD.pickVariant({ variants: vars.slice(0, 1), files: [] }, 'sd').files[0].name, 'abc.mp4');
+  // Facebook
+  eq('FB story path', FB.storyFromPath('/stories/123456/abcDEF/?x=1'), { bucket: '123456', id: 'abcDEF' });
+  eq('FB permalink keys', [FB.permKey('https://www.facebook.com/someone/posts/pfbid0abc?x=1'), FB.permKey('https://www.facebook.com/permalink.php?story_fbid=99&id=5')], ['post:pfbid0abc', 'post:99']);
+  // Facebook: extractor finds full-size photos and progressive video urls in GraphQL-shaped data
+  const fbj = { data: { node: { __typename: 'Photo', id: '111', image: { uri: 'https://scontent.fbcdn.net/a.jpg', width: 2048, height: 1000 } },
+    v: { __typename: 'Video', id: '222', deep: { videoDeliveryLegacyFields: { browser_native_hd_url: 'https://video.fbcdn.net/hd.mp4', browser_native_sd_url: 'https://video.fbcdn.net/sd.mp4' } } },
+    thumbOnly: { __typename: 'Photo', id: '333' } } };
+  const fbx = __BDFB.extract(fbj);
+  eq('FB extract photo', fbx.photos, [{ id: '111', uri: 'https://scontent.fbcdn.net/a.jpg', w: 2048, h: 1000 }]);
+  eq('FB extract video hd+sd', fbx.videos, [{ id: '222', hd: 'https://video.fbcdn.net/hd.mp4', sd: 'https://video.fbcdn.net/sd.mp4' }]);
+  FB.learnMedia(fbx);
+  eq('FB resolvePhoto from cache', (await FB.resolvePhoto('111')).files[0].url, 'https://scontent.fbcdn.net/a.jpg');
+  eq('FB resolveVideo prefers HD', (await FB.resolveVideo('222')).files[0].url, 'https://video.fbcdn.net/hd.mp4');
+  let fe = null; try { await FB.resolvePhoto('999'); } catch (e) { fe = e.message; }
+  eq('FB unknown photo -> helpful error', /Open any photo/.test(fe), true);
+  // ---- same media in several posts is saved once ----
+  const U = BD.util;
+  eq('mediaKey reddit/imgur/pin/x', [U.mediaKey('https://i.redd.it/abc123.jpg'), U.mediaKey('https://preview.redd.it/my-pic-9z.png?width=640&s=x'), U.mediaKey('https://v.redd.it/vid99/DASH_720.mp4?source=fallback'), U.mediaKey('https://v.redd.it/vid99/DASH_AUDIO_128.mp4'), U.mediaKey('https://i.imgur.com/Qw3rTy.jpg'), U.mediaKey('https://i.pinimg.com/originals/ab/cd/ef/abcdef0123456789abcdef0123456789.jpg'), U.mediaKey('https://pbs.twimg.com/media/Gabc_-1x?format=jpg&name=orig'), U.mediaKey('https://video.twimg.com/ext_tw_video/1234567890/pu/vid/avc1/1280x720/a.mp4?tag=12'), U.mediaKey('https://video.twimg.com/tweet_video/GifName.mp4'), U.mediaKey('https://example.com/a.jpg')],
+    ['reddit:img:abc123', 'reddit:img:my-pic-9z', 'reddit:vid:vid99', 'reddit:vid:vid99', 'imgur:Qw3rTy', 'pin:abcdef0123456789abcdef0123456789', 'x:img:Gabc_-1x', 'x:vid:1234567890', 'x:vid:GifName', null]);
+  store.media.clear(); calls.length = 0;
+  const pp = (id, urls) => ({ platform: 'reddit', owner: 'reddit', id, folder: 'reddit/pics', record: { platform: 'reddit', owner: 'reddit', id }, files: urls.map((u, i) => ({ url: u, name: id + '_' + i + '.jpg' })) });
+  const r1 = await BD.saveFiles(pp('r_a/1', ['https://i.redd.it/aaa.jpg', 'https://i.redd.it/bbb.jpg']), { dedupe: true });
+  const r2 = await BD.saveFiles(pp('r_a/2', ['https://i.redd.it/aaa.jpg']), { dedupe: true }); // the same picture reposted
+  const r3 = await BD.saveFiles(pp('r_b/3', ['https://i.redd.it/aaa.jpg', 'https://i.redd.it/ccc.jpg']), { dedupe: true }); // one repeat, one new
+  const dls = calls.filter(c => c.type === 'bd:download');
+  eq('dedupe: first post saves 2, repost saves nothing, mixed post saves only the new one', [r1.ok, r2.duplicate === true && r2.ok === 0, r3.ok, r3.skippedFiles, dls.map(c => c.files.length)], [2, true, 1, 1, [2, 1]]);
+  eq('dedupe: a duplicate-only post is still marked done (so it is not rescanned)', calls.some(c => c.type === 'bd:markDone' && c.record && c.record.id === 'r_a/2'), true);
+  calls.length = 0; const r4 = await BD.saveFiles(pp('r_a/4', ['https://i.redd.it/aaa.jpg'])); // single click: no dedupe
+  eq('single (explicit) download is never skipped', [r4.ok, calls.filter(c => c.type === 'bd:download').length], [1, 1]);
+  // parallel workers: the same media in two posts at the same moment is saved once
+  store.media.clear(); calls.length = 0;
+  const [pa, pb] = await Promise.all([BD.saveFiles(pp('p/1', ['https://i.redd.it/zzz.jpg']), { dedupe: true }), BD.saveFiles(pp('p/2', ['https://i.redd.it/zzz.jpg']), { dedupe: true })]);
+  eq('dedupe: concurrent identical media saved once', [pa.ok + pb.ok, calls.filter(c => c.type === 'bd:download').length], [1, 1]);
+  // ---- X / Twitter ----
+  const TW = BD.sites.twitter.__test;
+  const tweetJson = { data: { timeline: [
+    { rest_id: '100', core: { user_results: { result: { core: { screen_name: 'alice' } } } }, legacy: { created_at: 'Wed Oct 10 20:19:24 +0000 2018', extended_entities: { media: [
+      { type: 'photo', media_url_https: 'https://pbs.twimg.com/media/PhotoA.jpg' },
+      { type: 'video', media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/t.jpg', video_info: { variants: [{ content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/ext_tw_video/555/pu/pl/x.m3u8' }, { content_type: 'video/mp4', bitrate: 832000, url: 'https://video.twimg.com/ext_tw_video/555/pu/vid/avc1/640x360/lo.mp4' }, { content_type: 'video/mp4', bitrate: 2176000, url: 'https://video.twimg.com/ext_tw_video/555/pu/vid/avc1/1280x720/hi.mp4' }] } }] } } },
+    { rest_id: '200', core: { user_results: { result: { core: { screen_name: 'bob' } } } }, legacy: { retweeted_status_result: { result: { rest_id: '100', core: { user_results: { result: { core: { screen_name: 'alice' } } } }, legacy: { extended_entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/PhotoA.jpg' }] } } } }, extended_entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/PhotoA.jpg' }] } } },
+    { rest_id: '300', legacy: { full_text: 'no media here', entities: { urls: [] } } } ] } };
+  const xt = __BDX.extract(tweetJson);
+  eq('X extract: media tweets + retweet link, text-only ignored', xt.map(t => [t.id, t.user, t.media.length, t.rtOf]).sort(), [['100', 'alice', 2, null], ['200', 'bob', 1, '100']]);
+  const tp = TW.tweetToPost(xt.find(t => t.id === '100'));
+  eq('X post: original-size photo + best mp4, named by user/id', tp.files.map(f => [f.url, f.name.replace(/^\d{4}-\d\d-\d\d_/, '')]), [['https://pbs.twimg.com/media/PhotoA?format=jpg&name=orig', 'alice_100_1.jpg'], ['https://video.twimg.com/ext_tw_video/555/pu/vid/avc1/1280x720/hi.mp4', 'alice_100_2.mp4']]);
+  eq('X paths', [TW.statusFromPath('/alice/status/123'), TW.profileFromPath('/alice/media'), TW.profileFromPath('/home'), TW.profileFromPath('/alice/status/1')], [{ user: 'alice', id: '123' }, 'alice', null, null]);
+  // a retweet of the same video, saved after the original: the media is recognised as already saved
+  store.media.clear(); calls.length = 0;
+  const orig = TW.tweetToPost(xt.find(t => t.id === '100')); const again = TW.tweetToPost({ ...xt.find(t => t.id === '100'), id: '9999', user: 'bob' });
+  const x1 = await BD.saveFiles(orig, { dedupe: true }); const x2 = await BD.saveFiles(again, { dedupe: true });
+  eq('X: the same video/photo reposted under another tweet id is saved once', [x1.ok, x2.duplicate === true], [2, true]);
+  // public timeline route (embedded timeline HTML), through bd:fetchText
+  window.fetchTextReply = '<html>' + 'x'.repeat(300) + '<scr' + 'ipt id="__NEXT_DATA__" type="application/json">' + JSON.stringify({ props: { pageProps: { timeline: { entries: [
+    { type: 'tweet', content: { tweet: { id_str: '1', created_at: 'Wed Oct 10 20:19:24 +0000 2018', user: { screen_name: 'carol' }, extended_entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/P1.jpg' }] } } } },
+    { type: 'tweet', content: { tweet: { id_str: '2', user: { screen_name: 'carol' }, retweeted_status: { id_str: '1', user: { screen_name: 'dave' }, extended_entities: { media: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/P1.jpg' }] } } } } },
+    { type: 'tweet', content: { tweet: { id_str: '3', user: { screen_name: 'carol' }, text: 'words only' } } } ] } } } }) + '</scr' + 'ipt></html>';
+  const pplan = await TW.publicPlan('carol'); const pids = []; for await (const e of pplan.iterate()) pids.push(e.id);
+  eq('X public timeline: retweet collapses onto its original, text-only skipped', [pplan.total, pids], [1, ['1']]);
+  window.fetchTextReply = '<html>' + 'x'.repeat(300) + '</html>'; let pe = null; try { await TW.publicPlan('carol'); } catch (e) { pe = e.message; }
+  eq('X public timeline: unavailable -> clear message', /no public posts/.test(pe), true);
+  // ---- Reddit RedGIFs post when RedGIFs is unreachable: Reddit's own copy, with a notice ----
+  const rgPost = { id: 'rg1', title: 'T', subreddit: 'gifs', url_overridden_by_dest: 'https://www.redgifs.com/watch/SomeId', preview: { reddit_video_preview: { fallback_url: 'https://v.redd.it/copy1/DASH_480.mp4?source=fallback' } } };
+  const rgd = RD.filesFromData(rgPost);
+  eq('Reddit RedGIFs post: redgif id first, Reddit copy kept as fallback', [rgd.redgif, rgd.fallback.map(f => f.url), rgd.files], ['someid', ['https://v.redd.it/copy1/DASH_480.mp4'], undefined]);
+  const realFetch2 = window.fetch; const realRg = BD.redgifs.resolve;
+  window.fetch = async (u, o) => /comments\/rg1/.test(String(u)) ? new Response(JSON.stringify([{ data: { children: [{ data: rgPost }] } }]), { status: 200 }) : realFetch2(u, o);
+  BD.redgifs.resolve = async () => { throw new Error('api.redgifs.com did not answer within 9 seconds'); };
+  const fb = await BD.sites.reddit.resolve({ permalink: '/r/gifs/comments/rg1/t/' });
+  eq('Reddit RedGIFs unreachable -> saves Reddit copy and says so', [fb.files.length, /Reddit's own copy/.test(fb.notice)], [1, true]);
+  BD.redgifs.resolve = realRg; window.fetch = realFetch2;
+  // Pinterest board path
+  eq('Pin board path', [PN.boardFromPath('/someone/my-board/'), PN.boardFromPath('/pin/123/'), PN.boardFromPath('/someone/_saved/'), PN.boardFromPath('/someone/')], [{ user: 'someone', slug: 'my-board' }, null, null, null]);
+  // Instagram: all stories of a user from what the viewer loaded
+  IG.remember({ pk: '11', taken_at: 20, user: { username: 'natgeo' }, image_versions2: { candidates: [{ url: 'https://x.cdninstagram.com/s1.jpg', width: 5 }] } });
+  IG.remember({ pk: '12', taken_at: 10, user: { username: 'natgeo' }, video_versions: [{ url: 'https://x.cdninstagram.com/s2.mp4', width: 5 }] });
+  IG.remember({ pk: '13', taken_at: 30, user: { username: 'other' }, image_versions2: { candidates: [{ url: 'https://x.cdninstagram.com/s3.jpg', width: 5 }] } });
+  const sp = await IG.storyPlan('natgeo'); const sids = []; for await (const e of sp.iterate()) sids.push([e.id, (await e.getPost()).files[0].name.split('_').pop()]);
+  eq('IG stories: only that user, oldest first', [sp.total, sp.folder, sids], [2, 'natgeo/stories', [['story_12', '12.mp4'], ['story_11', '11.jpg']]]);
+  // Blobs: files with a Blob are carried through saveFiles (downloads path turns them into object URLs)
+  calls.length = 0;
+  const post = { platform: 'whatsapp', owner: 'status', id: 'w1', folder: 'whatsapp', files: [{ name: 'a.jpg', blob: new Blob(['x'], { type: 'image/jpeg' }) }] };
+  await BD.saveFiles(post);
+  const sent = calls.find(c => c.type === 'bd:download');
+  eq('Blob file sent to downloads as a blob: URL', [sent.files[0].name, sent.files[0].url.startsWith('blob:'), 'blob' in sent.files[0]], ['a.jpg', true, false]);
+  eq('extFromMime', [BD.util.extFromMime('image/jpeg', '.x'), BD.util.extFromMime('video/mp4; codecs=avc1', '.x'), BD.util.extFromMime('what/ever', '.x')], ['.jpg', '.mp4', '.x']);
+  // ---- RedGIFs feed: each item is identified from itself, not from the address bar (which keeps the first id) ----
+  const RG = BD.sites.redgifs.__test;
+  history.replaceState(null, '', location.pathname + location.search); // address bar has no gif id in the test page
+  const feed = document.createElement('div');
+  feed.innerHTML = '<div id="gif_firstone"><video src="https://media.redgifs.com/FirstOne-mobile.mp4"></video></div>' +
+    '<div id="item2"><video src="https://media.redgifs.com/SecondOne-silent.mp4"></video></div>' +
+    '<div id="item3"><a href="/watch/thirdone"><img src="https://media.redgifs.com/ThirdOne-poster.jpg"></a></div>' +
+    '<section id="many"><a href="/watch/aaa"></a><a href="/watch/bbb"></a><video id="mv" poster="https://media.redgifs.com/Bbb-poster.jpg"></video></section>';
+  document.body.append(feed);
+  eq('RedGIFs id from feed item (id attr / video src / link / poster)', [
+    RG.idFromElement(feed.querySelector('#gif_firstone video')), RG.idFromElement(feed.querySelector('#item2 video')),
+    RG.idFromElement(feed.querySelector('#item3 img')), RG.idFromElement(feed.querySelector('#mv')),
+  ], ['firstone', 'secondone', 'thirdone', 'bbb']);
+  eq('RedGIFs media url ids', [RG.idFromMediaUrl('https://media.redgifs.com/Abc-mobile.mp4'), RG.idFromMediaUrl('https://x.com/a.mp4'), RG.idFromMediaUrl('https://thumbs2.redgifs.com/Qq-small.jpg')], ['abc', null, 'qq']);
+  feed.remove();
+  // successive resolves give successive titles (nothing cached between previews)
+  const realRg2 = BD.bgFetchJson;
+  BD.bgFetchJson = async (u) => /auth/.test(u) ? { token: 't' } : { gif: { userName: 'u' + u.split('/').pop(), urls: { hd: 'https://m.redgifs.com/h.mp4', sd: 'https://m.redgifs.com/s.mp4' } } };
+  const ta = await BD.redgifs.resolve('one'), tb = await BD.redgifs.resolve('two');
+  BD.bgFetchJson = realRg2;
+  eq('RedGIFs titles differ per video', [ta.title, tb.title], ['RedGIFs one by uone', 'RedGIFs two by utwo']);
+  // ---- Instagram highlights / tagged ----
+  eq('IG paths: highlight not a story; tagged', [IG.highlightFromPath('/stories/highlights/17900/'), IG.storyFromPath('/stories/highlights/17900/'), IG.storyFromPath('/stories/bob/123/'), IG.taggedFromPath('/bob/tagged/'), IG.taggedFromPath('/bob/')], ['17900', null, { username: 'bob', storyId: '123' }, 'bob', null]);
+  const hlJson = { reels: { 'highlight:55': { id: 'highlight:55', title: 'Trip 2024', user: { username: 'bob' }, items: [
+    { pk: '2', taken_at: 20, image_versions2: { candidates: [{ url: 'https://x.cdninstagram.com/h2.jpg', width: 9 }] } },
+    { pk: '1', taken_at: 10, video_versions: [{ url: 'https://x.cdninstagram.com/h1.mp4', width: 9 }] } ] } } };
+  const hx = __BDIG.extract(hlJson);
+  eq('IG extract tags highlight items', hx.map(i => [i.pk, i.hl, i.hlTitle, i.user.username]), [['2', '55', 'Trip 2024', 'bob'], ['1', '55', 'Trip 2024', 'bob']]);
+  const realFetch3 = window.fetch;
+  window.fetch = async (u, o) => /reels_media/.test(String(u)) ? new Response(JSON.stringify(hlJson), { status: 200 }) : realFetch3(u, o);
+  const hp = await IG.highlightPlan(['55'], 'bob'); const hps = []; for await (const e of hp.iterate()) { const p = await e.getPost(); hps.push([e.id, p.folder, p.owner, p.files[0].name.replace(/^\d{2}_\d{4}-\d\d-\d\d_/, '')]); }
+  window.fetch = realFetch3;
+  eq('IG highlight plan: own folder per highlight, in order', [hp.total, hps.map(x => x.slice(0, 3)), hps.map(x => x[3])], [2, [['hl_1', 'bob/highlights/Trip_2024_55', 'bob~highlights'], ['hl_2', 'bob/highlights/Trip_2024_55', 'bob~highlights']], ['1.mp4', '2.jpg']]);
+  let hlErr = ''; try { await IG.highlightPlan([], 'bob'); } catch (e) { hlErr = e.message; }
+  eq('IG highlight plan: clear message when none', /No highlights/.test(hlErr), true);
+  // ---- look-alike pictures ----
+  const mkImg = async (w, h, seed, q) => { const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+    const g2 = x.createLinearGradient(0, 0, w, h); g2.addColorStop(0, seed ? '#223' : '#eee'); g2.addColorStop(1, seed ? '#fd5' : '#124'); x.fillStyle = g2; x.fillRect(0, 0, w, h);
+    x.fillStyle = seed ? '#c22' : '#2a6'; x.beginPath(); x.arc(w * (seed ? 0.7 : 0.3), h * 0.4, h * 0.25, 0, 7); x.fill();
+    x.fillStyle = seed ? '#00a' : '#fa0'; x.fillRect(w * (seed ? 0.1 : 0.5), h * (seed ? 0.6 : 0.1), w * 0.3, h * 0.2);
+    return new Promise(r => c.toBlob(r, 'image/jpeg', q)); };
+  const A1 = await mkImg(800, 600, 0, 0.95), A2 = await mkImg(400, 300, 0, 0.4), B1 = await mkImg(800, 600, 1, 0.95);
+  const iA1 = await BD.phash.infoOf(A1), iA2 = await BD.phash.infoOf(A2), iB1 = await BD.phash.infoOf(B1);
+  eq('phash: re-compressed + resized copy is similar; a different picture is not', [BD.phash.similar(iA1, iA2), BD.phash.similar(iA1, iB1), BD.phash.hamming(iA1.h, iB1.h) > 10], [true, false, true]);
+  eq('phash: better = more pixels, else bigger file', [BD.phash.better(iA1, iA2), BD.phash.better(iA2, iA1), BD.phash.better({ w: 10, hgt: 10, bytes: 500 }, { w: 10, hgt: 10, bytes: 100 }), BD.phash.better({ w: 10, hgt: 10, bytes: 105 }, { w: 10, hgt: 10, bytes: 100 })], [true, false, true, false]);
+  eq('phash: flat picture is not hashed', BD.phash.dhashFromGray(new Array(72).fill(100)), null);
+  window.imgStore = [];
+  const blobs = { 'https://i/a_small.jpg': A2, 'https://i/a_big.jpg': A1, 'https://i/b.jpg': B1, 'https://i/a_small2.jpg': A2 };
+  const fetcher = async (u) => ({ blob: blobs[u] });
+  const f1 = await BD.phash.filterFiles([{ url: 'https://i/a_small.jpg', name: 'a_small.jpg' }, { url: 'https://i/b.jpg', name: 'b.jpg' }, { url: 'https://i/a_small2.jpg', name: 'a_small2.jpg' }], fetcher);
+  eq('similar filter: copy of an earlier picture skipped', [f1.files.map(f => f.name), f1.skipped], [['a_small.jpg', 'b.jpg'], 1]);
+  const f2 = await BD.phash.filterFiles([{ url: 'https://i/a_big.jpg', name: 'a_big.jpg' }], fetcher);
+  eq('similar filter: a sharper copy of a saved picture is still saved', [f2.files.map(f => f.name), f2.upgraded], [['a_big.jpg'], 1]);
+  const f3 = await BD.phash.filterFiles([{ url: 'https://i/a_small.jpg', name: 'again.jpg' }, { url: 'https://v/x.mp4', name: 'x.mp4' }], fetcher);
+  eq('similar filter: worse copy skipped now, videos untouched', [f3.files.map(f => f.name), f3.skipped], [['x.mp4'], 1]);
+  const f4 = await BD.phash.filterFiles([{ url: 'https://i/broken.jpg', name: 'broken.jpg' }], async () => { throw new Error('CORS'); });
+  eq('similar filter: fails open when the picture cannot be read', f4.files.map(f => f.name), ['broken.jpg']);
+  // end to end through saveFiles: second post with a look-alike is a pure duplicate
+  window.imgStore = [];
+  const fetchBlobReal = BD.fetchBlob; BD.fetchBlob = async (u) => ({ blob: blobs[u] });
+  const sr1 = await BD.saveFiles({ platform: 'reddit', owner: 's', id: 'p1', folder: 'reddit/s', files: [{ url: 'https://i/a_small.jpg', name: 'p1.jpg' }] }, { dedupe: true, similar: true });
+  const sr2 = await BD.saveFiles({ platform: 'reddit', owner: 's', id: 'p2', folder: 'reddit/s', files: [{ url: 'https://i/a_small2.jpg', name: 'p2.jpg' }] }, { dedupe: true, similar: true });
+  BD.fetchBlob = fetchBlobReal;
+  eq('saveFiles: look-alike in another post is skipped as duplicate', [sr1.ok, sr2.duplicate, sr2.skippedFiles], [1, true, 1]);
+  // ---- bdsmlr ----
+  const BM = BD.sites.bdsmlr.__test;
+  eq('bdsmlr blog from address', [BM.blogFromLocation('someblog.bdsmlr.com', '/'), BM.blogFromLocation('bdsmlr.com', '/blog/other'), BM.blogFromLocation('bdsmlr.com', '/login'), BM.blogFromLocation('www.bdsmlr.com', '/')], ['someblog', 'other', null, null]);
+  eq('bdsmlr srcset picks the largest', BM.bestSrcset('a.jpg 400w, b.jpg 1200w, c.jpg 800w'), 'b.jpg');
+  const bm = document.createElement('div');
+  bm.innerHTML = '<div class="avatar"><img src="/av.jpg" style="width:200px;height:200px"></div>' +
+    '<article data-post-id="777"><a href="/files/full1.jpg"><img src="/t1.jpg" style="width:300px;height:200px;display:block"></a><img src="/files/p2.png" style="width:300px;height:200px;display:block"></article>' +
+    '<article data-post-id="778"><video src="/v/clip.mp4" style="width:300px;height:200px;display:block"></video></article>';
+  document.body.append(bm);
+  const els = BM.postElements();
+  const bp = els.map(e => BM.postFromElement(e, 'blog'));
+  eq('bdsmlr posts: ids, carousel-style names, full-size link preferred, avatar ignored', bp.map(p => [p.id, p.files.map(f => f.name), p.files.map(f => new URL(f.url).pathname)]), [['777', ['777_1of2_full1.jpg', '777_2of2_p2.png'], ['/files/full1.jpg', '/files/p2.png']], ['778', ['778_clip.mp4'], ['/v/clip.mp4']]]);
+  bm.remove();
+  eq('Reddit post titles',[RD.filesFromData({ id: 'q', subreddit: 's', title: 'Hello', url: 'https://i.redd.it/q.jpg' }).title, RD.filesFromData({ id: 'q', subreddit: 's', url: 'https://i.redd.it/q.jpg' }).title], ['Hello', 'r/s post q']);
+})().catch((e) => { results.push(false); document.getElementById('out').insertAdjacentHTML('beforeend', '<div class="bad">FAIL new-features block threw: ' + e.stack + '</div>'); });
+</script></body></html>
