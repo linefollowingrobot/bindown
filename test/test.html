@@ -326,19 +326,54 @@ setTimeout(() => {
   const sr2 = await BD.saveFiles({ platform: 'reddit', owner: 's', id: 'p2', folder: 'reddit/s', files: [{ url: 'https://i/a_small2.jpg', name: 'p2.jpg' }] }, { dedupe: true, similar: true });
   BD.fetchBlob = fetchBlobReal;
   eq('saveFiles: look-alike in another post is skipped as duplicate', [sr1.ok, sr2.duplicate, sr2.skippedFiles], [1, true, 1]);
-  // ---- bdsmlr ----
+  // ---- bdsmlr: the real site is built entirely from nested OPEN shadow DOM web components (<post-feed-item> ->
+  // shadow root -> ... -> <media-renderer> -> its own shadow root -> <img>). Build the same shape here so the
+  // shadow-piercing query/ascend code is exercised for real, not just against plain HTML. ----
   const BM = BD.sites.bdsmlr.__test;
-  eq('bdsmlr blog from address', [BM.blogFromLocation('someblog.bdsmlr.com', '/'), BM.blogFromLocation('bdsmlr.com', '/blog/other'), BM.blogFromLocation('bdsmlr.com', '/login'), BM.blogFromLocation('www.bdsmlr.com', '/')], ['someblog', 'other', null, null]);
-  eq('bdsmlr srcset picks the largest', BM.bestSrcset('a.jpg 400w, b.jpg 1200w, c.jpg 800w'), 'b.jpg');
-  const bm = document.createElement('div');
-  bm.innerHTML = '<div class="avatar"><img src="/av.jpg" style="width:200px;height:200px"></div>' +
-    '<article data-post-id="777"><a href="/files/full1.jpg"><img src="/t1.jpg" style="width:300px;height:200px;display:block"></a><img src="/files/p2.png" style="width:300px;height:200px;display:block"></article>' +
-    '<article data-post-id="778"><video src="/v/clip.mp4" style="width:300px;height:200px;display:block"></video></article>';
-  document.body.append(bm);
-  const els = BM.postElements();
-  const bp = els.map(e => BM.postFromElement(e, 'blog'));
-  eq('bdsmlr posts: ids, carousel-style names, full-size link preferred, avatar ignored', bp.map(p => [p.id, p.files.map(f => f.name), p.files.map(f => new URL(f.url).pathname)]), [['777', ['777_1of2_full1.jpg', '777_2of2_p2.png'], ['/files/full1.jpg', '/files/p2.png']], ['778', ['778_clip.mp4'], ['/v/clip.mp4']]]);
-  bm.remove();
+  eq('bdsmlr blog from address', [BM.blogFromLocation('someblog.bdsmlr.com', '/'), BM.blogFromLocation('bdsmlr.com', '/blog/other'), BM.blogFromLocation('bdsmlr.com', '/login'), BM.blogFromLocation('bdsmlr.com', '/feed/for/you'), BM.blogFromLocation('www.bdsmlr.com', '/')], ['someblog', 'other', null, null, null]);
+  function mkBdsmlrPost(id, owner, imgs) {
+    const host = document.createElement('post-feed-item');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<article class="card"><header><a class="blog-name" href="/blog/${owner}"></a></header><div class="content-block" data-content-block="html"><a class="card-overlay-link" href="/post/${id}"></a></div><div class="media-gallery"></div></article>`;
+    const gallery = root.querySelector('.media-gallery');
+    for (const src of imgs) {
+      const mr = document.createElement('media-renderer');
+      const mroot = mr.attachShadow({ mode: 'open' });
+      const img = document.createElement('img');
+      img.src = src;
+      Object.defineProperty(img, 'naturalWidth', { value: 800 }); // stands in for "this picture is big enough to count"
+      mroot.append(img);
+      gallery.append(mr);
+    }
+    document.body.append(host);
+    return host;
+  }
+  const bm1 = mkBdsmlrPost('878262610', 'modern-white-marriage', ['https://ocdn.bdsmlr.com/a.gif?e=1&t=x', 'https://ocdn.bdsmlr.com/b.gif?e=1&t=y']);
+  const bm2 = mkBdsmlrPost('878262572', 'BlackMasterDemanding', ['https://ocdn.bdsmlr.com/c.jpg?e=1&t=z']);
+  // a post not yet rendered its media (lazily loaded, still below the fold) - must be skipped, not crash the scan
+  const bm3 = mkBdsmlrPost('878262500', 'someone', []);
+  const hosts = BM.postHosts();
+  eq('bdsmlr: finds every <post-feed-item>, through shadow DOM', hosts.length, 3);
+  const posts = hosts.map((h) => { try { return BM.postFromElement(h, null); } catch (e) { return { error: e.message }; } });
+  eq('bdsmlr: per-post owner (not one blog-wide owner), id from the overlay link, carousel-aware names', posts.map((p) => [p.owner, p.id, (p.files || []).map((f) => f.name)]), [
+    ['modern-white-marriage', '878262610', ['878262610_1of2_a.gif', '878262610_2of2_b.gif']],
+    ['BlackMasterDemanding', '878262572', ['878262572_c.jpg']],
+    [undefined, undefined, []],
+  ]);
+  eq('bdsmlr: a post with no media loaded yet fails cleanly (bulkPlan just skips it)', /No picture or video/.test(posts[2].error), true);
+  // hover: a mouse event's composedPath() lists every element under the cursor, shadow boundaries included -
+  // detectTarget must walk it to find the picture AND which <post-feed-item> it belongs to.
+  function fakeComposedPath(el) {
+    const out = [];
+    for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode().host)) out.push(n);
+    return out;
+  }
+  const img1 = bm1.shadowRoot.querySelector('media-renderer').shadowRoot.querySelector('img');
+  const det = BD.sites.bdsmlr.detectTarget(fakeComposedPath(img1));
+  eq('bdsmlr: hover finds the picture and its post, across 3 levels of shadow DOM', [det && det.el === img1, det && det.ref.el === bm1], [true, true]);
+  const detPost = det && BM.postFromElement(det.ref.el, null);
+  eq('bdsmlr: resolves to the same post the bulk scan found', detPost && detPost.id, '878262610');
+  [bm1, bm2, bm3].forEach((h) => h.remove());
   eq('Reddit post titles',[RD.filesFromData({ id: 'q', subreddit: 's', title: 'Hello', url: 'https://i.redd.it/q.jpg' }).title, RD.filesFromData({ id: 'q', subreddit: 's', url: 'https://i.redd.it/q.jpg' }).title], ['Hello', 'r/s post q']);
 })().catch((e) => { results.push(false); document.getElementById('out').insertAdjacentHTML('beforeend', '<div class="bad">FAIL new-features block threw: ' + e.stack + '</div>'); });
 </script></body></html>

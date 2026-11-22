@@ -1,15 +1,39 @@
-/* bdsmlr.com (a Tumblr-style microblogging site): photos and videos in the posts you see, and "download this whole blog".
- * bdsmlr needs a login to view, so this reads the media straight from the page you are looking at (no private API):
- * every post's pictures/videos are found in the page, and the whole-blog download scrolls the page to load more posts. */
+/* bdsmlr.com: photos and videos in the posts you see, and "download this whole blog".
+ *
+ * bdsmlr's whole app is built from nested, OPEN Shadow DOM web components (<post-feed-item>, <media-renderer>, ...),
+ * not plain HTML - a post's picture is several shadow boundaries below document.body. So two things that work on
+ * ordinary sites don't work here:
+ *   - document.querySelectorAll() never sees inside a shadow root: scanning the page for "download everything"
+ *     needs a shadow-piercing query (deepQueryAll below).
+ *   - closest()/parentElement stop dead at a shadow root's edge: finding "the post this picture belongs to" needs
+ *     a version of that walk which, on hitting a shadow root, continues from its host element (closestDeep below).
+ * Hovering still works the ordinary way, because a mouse event's composedPath() already lists every element the
+ * cursor is over, shadow boundaries included - so detectTarget just reads it off that path. */
 (function (g) {
   'use strict';
   const BD = g.BinDown;
   const U = BD.util;
 
-  const RESERVED = new Set('login register password logout settings dashboard explore search tag tags blogs followers following inbox messages notifications help about terms privacy dmca contact post posts api'.split(' '));
-  const IMG_EXT = /\.(jpe?g|png|webp|gif)(\?|$)/i;
-  const VID_EXT = /\.(mp4|webm|mov|m4v)(\?|$)/i;
-  const SKIP_AREA = '[class*="avatar" i],[class*="profile-pic" i],[class*="emoji" i],[class*="logo" i],nav,header,footer';
+  const RESERVED = new Set('login register password logout settings dashboard explore search tag tags blog blogs followers following inbox messages notifications help about terms privacy dmca contact post posts feed api'.split(' '));
+
+  // Every element under `root`, and under the (open) shadow root of every custom element inside it, matching `sel`.
+  function deepQueryAll(root, sel, out) {
+    out = out || [];
+    for (const el of root.querySelectorAll(sel)) out.push(el);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) deepQueryAll(el.shadowRoot, sel, out);
+    return out;
+  }
+  // parentElement, except when that's null because we're at the top of a shadow root - then its host element.
+  function ascend(n) {
+    if (n.parentElement) return n.parentElement;
+    const root = n.getRootNode && n.getRootNode();
+    return root && root.host ? root.host : null;
+  }
+  function closestDeep(el, pred) {
+    for (let n = el; n; n = ascend(n)) if (pred(n)) return n;
+    return null;
+  }
+  const isPostHost = (n) => n.tagName === 'POST-FEED-ITEM';
 
   // blog name from the address: name.bdsmlr.com, or bdsmlr.com/blog/name, or bdsmlr.com/name
   function blogFromLocation(host, path) {
@@ -22,76 +46,33 @@
     const m = h && /\/post\/(\d+)/.exec(h);
     return m ? m[1] : null;
   };
+  // from inside one post's shadow tree: who posted it (<a class="blog-name" href="/blog/name">) and the post id
+  // (<a class="card-overlay-link" href="/post/12345">).
+  function blogOf(root) {
+    const a = deepQueryAll(root, 'a[href^="/blog/"]')[0];
+    const m = a && /^\/blog\/([A-Za-z0-9_.-]+)/.exec(a.getAttribute('href'));
+    return m ? m[1] : null;
+  }
+  function postIdOf(root) {
+    const a = deepQueryAll(root, 'a[href*="/post/"]')[0];
+    return (a && postIdFromHref(a.getAttribute('href'))) || postIdFromHref(location.pathname);
+  }
 
-  // the biggest address in a srcset
-  function bestSrcset(s) {
-    let best = null;
-    let w = -1;
-    for (const part of String(s || '').split(',')) {
-      const [u, d] = part.trim().split(/\s+/);
-      if (!u) continue;
-      const n = parseFloat(d) || 1;
-      if (n > w) {
-        w = n;
-        best = u;
-      }
-    }
-    return best;
-  }
-  const abs = (u) => {
-    try {
-      return new URL(u, location.href).href;
-    } catch (e) {
-      return null;
-    }
-  };
-
-  // The full-size address of an <img>: a link around it that points to an image, else the biggest candidate it carries.
-  function imageUrl(img) {
-    const a = img.closest && img.closest('a[href]');
-    if (a && IMG_EXT.test(a.getAttribute('href'))) return abs(a.getAttribute('href'));
-    const cands = [bestSrcset(img.getAttribute('srcset')), bestSrcset(img.getAttribute('data-srcset')), img.getAttribute('data-full'), img.getAttribute('data-original'), img.getAttribute('data-src'), img.currentSrc, img.getAttribute('src')];
-    return abs(cands.find((c) => c && !/^data:/.test(c)));
-  }
-  function videoUrl(v) {
-    const src = v.currentSrc || v.getAttribute('src') || (v.querySelector('source[src]') || { getAttribute: () => null }).getAttribute('src');
-    return src && !/^blob:/.test(src) ? abs(src) : null;
-  }
   const isBig = (el, min) => {
     const r = el.getBoundingClientRect();
     const nw = el.naturalWidth || el.videoWidth || 0;
-    return Math.max(r.width, nw) >= min && (r.width >= 80 || nw >= min);
+    return Math.max(r.width, nw) >= min;
   };
-
-  // media inside one post element -> [{ url, video }]
-  function mediaOf(post) {
-    const out = [];
-    const seen = new Set();
-    for (const el of post.querySelectorAll('img,video')) {
-      if (el.closest(SKIP_AREA)) continue;
-      if (!isBig(el, 150)) continue;
-      const url = el.tagName === 'VIDEO' ? videoUrl(el) : imageUrl(el);
-      if (!url || seen.has(url) || !/^https?:/.test(url)) continue;
-      seen.add(url);
-      out.push({ url, video: el.tagName === 'VIDEO' });
+  function urlOf(el) {
+    let src;
+    if (el.tagName === 'VIDEO') src = el.currentSrc || el.getAttribute('src') || (el.querySelector('source[src]') || {}).getAttribute?.('src');
+    else src = el.currentSrc || el.getAttribute('src');
+    if (!src || /^(data|blob):/.test(src)) return null;
+    try {
+      return new URL(src, location.href).href;
+    } catch (e) {
+      return null;
     }
-    return out;
-  }
-  // the element that holds one whole post (the smallest ancestor with an id/data-id, a /post/ link, or <article>)
-  function postElement(el) {
-    for (let n = el; n && n !== document.body; n = n.parentElement) {
-      if (n.matches && n.matches('article,[data-post-id],[data-postid],[data-id],[id^="post" i],[class~="post"],[class*="post-" i],[class*="-post" i]') && mediaOf(n).length) return n;
-    }
-    return null;
-  }
-  function idOfPost(post, media) {
-    const direct = post.getAttribute('data-post-id') || post.getAttribute('data-postid') || post.getAttribute('data-id') || (/^post[-_]?(\d+)$/i.exec(post.id || '') || [])[1];
-    if (direct && /^\d+$/.test(direct)) return direct;
-    const a = post.querySelector('a[href*="/post/"]');
-    const fromLink = a && postIdFromHref(a.getAttribute('href'));
-    if (fromLink) return fromLink;
-    if (/\/post\/(\d+)/.test(location.pathname)) return /\/post\/(\d+)/.exec(location.pathname)[1];
-    return 'm' + (U.mediaKey ? String(U.mediaKey(media[0].url)).replace(/[^A-Za-z0-9]/g, '').slice(-16) : String(media[0].url).slice(-16));
   }
   const nameOf = (url, fallbackExt) => {
     let base = '';
@@ -102,32 +83,38 @@
     return { stem: U.clean(base.replace(/\.[A-Za-z0-9]{2,5}$/, '')).slice(0, 50), ext };
   };
 
-  // post element -> Post (several files = several pictures in one post, numbered like a carousel)
-  function postFromElement(el, blog) {
-    const media = mediaOf(el);
+  // media inside one post's shadow tree -> [{ url, video }], biggest-first, de-duplicated
+  function mediaOf(root) {
+    const out = [];
+    const seen = new Set();
+    for (const el of deepQueryAll(root, 'img,video')) {
+      if (!isBig(el, 130)) continue; // skips the small poster-blog avatar icon, which lives in the same shadow tree
+      const url = urlOf(el);
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push({ url, video: el.tagName === 'VIDEO' });
+    }
+    return out;
+  }
+
+  // <post-feed-item> host element -> Post (several files = several pictures in one post, numbered like a carousel)
+  function postFromElement(host, blog) {
+    const root = host.shadowRoot || host;
+    const media = mediaOf(root);
     if (!media.length) throw new Error('No picture or video found in this post.');
-    const id = idOfPost(el, media);
+    const owner = blogOf(root) || blog || 'blog';
+    const id = postIdOf(root) || 'm' + U.mediaKey(media[0].url).replace(/[^A-Za-z0-9]/g, '').slice(-16);
     const pad = (n) => String(n).padStart(String(media.length).length, '0');
     const files = media.map((m, i) => {
       const { stem, ext } = nameOf(m.url, m.video ? '.mp4' : '.jpg');
       const idx = media.length > 1 ? `_${pad(i + 1)}of${media.length}` : '';
       return { url: m.url, name: `${id}${idx}_${stem}${ext}`.slice(0, 150) };
     });
-    return { platform: 'bdsmlr', owner: blog, id, title: `${blog} ${id}`, folder: 'bdsmlr/' + blog, files };
+    return { platform: 'bdsmlr', owner, id, title: `${owner} ${id}`, folder: 'bdsmlr/' + owner, files };
   }
 
-  // every post element currently on the page
-  function postElements() {
-    const set = new Set();
-    for (const el of document.querySelectorAll('img,video')) {
-      if (el.closest(SKIP_AREA) || !isBig(el, 150)) continue;
-      const p = postElement(el);
-      if (p) set.add(p);
-    }
-    // drop containers that merely wrap several posts
-    const all = [...set];
-    return all.filter((p) => !all.some((q) => q !== p && p.contains(q)));
-  }
+  // every <post-feed-item> currently in the page (any depth of shadow DOM)
+  const postHosts = () => deepQueryAll(document, 'post-feed-item');
 
   async function bulkPlan(blog) {
     return {
@@ -142,10 +129,10 @@
         for (let round = 0; round < 1500 && idle < 8; round++) {
           await job.gate();
           let fresh = 0;
-          for (const el of postElements()) {
+          for (const host of postHosts()) {
             let post;
             try {
-              post = postFromElement(el, blog);
+              post = postFromElement(host, blog);
             } catch (e) {
               continue;
             }
@@ -168,16 +155,15 @@
     label: 'bdsmlr',
     fab: { right: '14px', top: '42%' },
     emptyHint: 'Open a blog to download everything, or hover a picture / video and click the round button.',
-    detectTarget(path, e) {
-      const media = BD.mediaAt(e, 150);
-      if (!media || media.closest(SKIP_AREA)) return null;
-      const post = postElement(media);
-      return post ? { el: media, ref: { el: post } } : null;
+    // path = e.composedPath(): every element the cursor is over, shadow boundaries included, deepest first
+    detectTarget(path) {
+      const media = path.find((el) => el instanceof Element && (el.tagName === 'IMG' || el.tagName === 'VIDEO') && isBig(el, 120));
+      if (!media) return null;
+      const host = path.find((el) => el instanceof Element && isPostHost(el)) || closestDeep(media, isPostHost);
+      if (!host) return null;
+      return { el: media, ref: { el: host } };
     },
-    resolve: async (ref) => {
-      const blog = blogFromLocation(location.hostname, location.pathname) || 'blog';
-      return postFromElement(ref.el, blog);
-    },
+    resolve: async (ref) => postFromElement(ref.el, blogFromLocation(location.hostname, location.pathname)),
     context() {
       const blog = blogFromLocation(location.hostname, location.pathname);
       if (!blog || /\/post\/\d+/.test(location.pathname)) return {};
@@ -192,6 +178,6 @@
       };
     },
   };
-  site.__test = { blogFromLocation, postIdFromHref, bestSrcset, mediaOf, postFromElement, postElements, postElement, idOfPost };
+  site.__test = { blogFromLocation, postIdFromHref, deepQueryAll, closestDeep, ascend, postFromElement, postHosts, mediaOf, blogOf, postIdOf, isPostHost };
   BD.register(site);
 })(globalThis);
