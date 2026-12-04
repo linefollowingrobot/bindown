@@ -1,0 +1,120 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>BinDown background tests</title>
+<style>body{font:14px monospace;padding:20px;background:#f8fafc}.ok{color:#15803d}.bad{color:#b91c1c;font-weight:bold}</style></head>
+<body><h3>BinDown background tests</h3><div id="out"></div>
+<script>
+/* A fake chrome.downloads: each address gets a scripted list of outcomes, one per attempt ('ok' or an interrupt code
+ * such as 'SERVER_BAD_CONTENT' / 'NETWORK_FAILED'), so the real background.js retry/fallback logic runs unchanged. */
+const outcomes = {}; // url -> ['NETWORK_FAILED', 'ok', ...]
+const attempts = []; // [{ url, filename }] in the order downloads were started
+const items = {};
+const changed = [];
+let nextId = 0;
+const removedIds = [];
+const erased = [];
+globalThis.chrome = {
+  storage: { local: { get: async () => ({}), set: async () => {} } },
+  runtime: { onMessage: { addListener() {} } },
+  downloads: {
+    onChanged: { addListener: (fn) => changed.push(fn) },
+    async download({ url, filename }) {
+      const id = ++nextId;
+      attempts.push({ url, filename });
+      const list = outcomes[url] || ['ok'];
+      const res = list.length > 1 ? list.shift() : list[0];
+      const full = 'C:\\Users\\me\\Downloads\\' + filename.replace(/\//g, '\\');
+      items[id] = { id, state: 'in_progress', filename: full };
+      setTimeout(() => {
+        items[id] = res === 'ok' ? { id, state: 'complete', filename: full, exists: true } : { id, state: 'interrupted', error: res, filename: full };
+        changed.forEach((fn) => fn({ id, state: { current: items[id].state } }));
+      }, 5);
+      return id;
+    },
+    async search({ id, query }) {
+      if (id) return [items[id]];
+      return Object.values(items).filter((d) => d && (query || []).every((q) => (d.filename || '').toLowerCase().includes(q.toLowerCase())));
+    },
+    async cancel() {},
+    async removeFile(id) { if (!items[id] || !items[id].exists) throw new Error('not there'); items[id].exists = false; removedIds.push(id); },
+    async erase({ id }) { erased.push(id); delete items[id]; return [id]; },
+  },
+};
+</script>
+<script src="../src/background.js"></script>
+<script>
+const out = document.getElementById('out');
+const results = [];
+function eq(name, a, b) {
+  const ok = JSON.stringify(a) === JSON.stringify(b);
+  results.push(ok);
+  out.insertAdjacentHTML('beforeend', `<div class="${ok ? 'ok' : 'bad'}">${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : ' got ' + JSON.stringify(a) + ' want ' + JSON.stringify(b)}</div>`);
+}
+(async () => {
+  const run = async (files) => { attempts.length = 0; return handleDownload({ folder: 'bdsmlr/x', files }); };
+
+  // the original is gone (404) but the copy the page shows exists: saved from the copy, under the copy's name
+  outcomes['https://cdn/a.gif'] = ['SERVER_BAD_CONTENT'];
+  let r = await run([{ url: 'https://cdn/a.gif', name: 'a.gif', fallbacks: [{ url: 'https://cdn/a.mp4', name: 'a.mp4' }] }]);
+  eq('a 404 falls back to the next address, without asking for the dead one twice', [r.ok, r.failed, attempts.map((x) => x.url)], [1, 0, ['https://cdn/a.gif', 'https://cdn/a.mp4']]);
+  eq('the fallback is saved under its own name', attempts[1].filename, 'BinDown/bdsmlr/x/a.mp4');
+
+  // every address is gone: one clear, readable failure
+  outcomes['https://cdn/b.gif'] = ['SERVER_BAD_CONTENT'];
+  outcomes['https://cdn/b.mp4'] = ['SERVER_BAD_CONTENT'];
+  r = await run([{ url: 'https://cdn/b.gif', name: 'b.gif', fallbacks: [{ url: 'https://cdn/b.mp4', name: 'b.mp4' }] }]);
+  eq('all addresses gone -> one failure, explained in words (with the raw code kept)', [r.ok, r.failed, r.errors], [0, 1, ['the server no longer has this file (404) (SERVER_BAD_CONTENT)']]);
+
+  // the main address works: fallbacks are never touched
+  r = await run([{ url: 'https://cdn/c.jpg', name: 'c.jpg', fallbacks: [{ url: 'https://cdn/c2.jpg', name: 'c2.jpg' }] }]);
+  eq('a working address never tries its fallbacks', [r.ok, attempts.map((x) => x.url)], [1, ['https://cdn/c.jpg']]);
+
+  // a file the page handed over as bytes: never "falls back" to an address
+  outcomes['blob:'] = ['ok'];
+  r = await run([{ blob: new Blob(['x'], { type: 'image/gif' }), name: 'd.gif', fallbacks: [{ url: 'https://cdn/d.mp4', name: 'd.mp4' }] }]);
+  eq('a file sent as bytes is saved from the bytes, never from a fallback address', [r.ok, attempts.length, /^blob:/.test(attempts[0].url)], [1, 1, true]);
+
+  // Chrome: a file made in the page arrives as a data: URL (its messaging can't carry a Blob)
+  outcomes['data:image/gif;base64,R0lG'] = ['ok'];
+  r = await run([{ dataUrl: 'data:image/gif;base64,R0lG', name: 'made.gif', fallbacks: [{ url: 'https://cdn/made.mp4', name: 'made.mp4' }] }]);
+  eq('a file made in the page (Chrome: as a data: URL) is saved from it, under its name, never from a fallback', [r.ok, attempts.map((x) => x.url), attempts[0].filename], [1, ['data:image/gif;base64,R0lG'], 'BinDown/bdsmlr/x/made.gif']);
+
+  // a dropped connection is retried (after a short wait), and then succeeds
+  outcomes['https://cdn/e.jpg'] = ['NETWORK_FAILED', 'ok'];
+  r = await run([{ url: 'https://cdn/e.jpg', name: 'e.jpg' }]);
+  eq('a dropped connection is retried, then succeeds', [r.ok, attempts.map((x) => x.url)], [1, ['https://cdn/e.jpg', 'https://cdn/e.jpg']]);
+
+  // optional files (e.g. Reddit's alternative audio tracks) failing don't count as a failed post
+  outcomes['https://cdn/f.mp4'] = ['SERVER_BAD_CONTENT'];
+  r = await run([{ url: 'https://cdn/g.mp4', name: 'g.mp4' }, { url: 'https://cdn/f.mp4', name: 'f.mp4', optional: true }]);
+  eq('an optional file that is missing is not a failure', [r.ok, r.failed], [1, 0]);
+
+  // ---- what's already in a download folder, seen through the download history ----
+  outcomes['https://cdn/old.mp4'] = ['ok'];
+  outcomes['https://cdn/other.jpg'] = ['ok'];
+  await handleDownload({ folder: 'bdsmlr/OldBlog', files: [{ url: 'https://cdn/old.mp4', name: '42_old.mp4' }] });
+  await handleDownload({ folder: 'bdsmlr/OldBlogTwo', files: [{ url: 'https://cdn/other.jpg', name: '43_other.jpg' }] });
+  const names = await savedNames({ folder: 'bdsmlr/oldblog' });
+  eq('saved files: lists what was saved into exactly that folder (any letter case), not a similarly named one', names, [{ name: '42_old.mp4', exists: true }]);
+  let rm = await removeSaved({ folder: 'bdsmlr/OldBlog', name: '42_OLD.mp4' });
+  eq('saved files: deleting one removes the file BinDown saved', [rm.removed, removedIds.length], [1, 1]);
+  rm = await removeSaved({ folder: 'bdsmlr/OldBlogTwo', name: 'nope.mp4' });
+  eq('saved files: deleting a name that is not there touches nothing', [rm.removed, removedIds.length], [0, 1]);
+  attempts.length = 0;
+  const w = await writeText({ folder: 'bdsmlr/OldBlog', name: 'bindown-downloaded.txt', text: '# x\n42\n' });
+  eq('record file: written in place (overwrite), as text, then dropped from the download list', [w.ok, attempts[0].filename, decodeURIComponent(attempts[0].url.split(',')[1]), erased.length > 0], [true, 'BinDown/bdsmlr/OldBlog/bindown-downloaded.txt', '# x\n42\n', true]);
+
+  // the background keeps itself awake while a download is pending (Chrome would otherwise stop it mid-download)
+  eq('keeps awake only while work is pending', [(workStarted(), busy), (workEnded(), busy), (workEnded(), busy)], [1, 0, 0]);
+
+  // right-click > Download with BinDown
+  attempts.length = 0;
+  await saveFromMenu({ srcUrl: 'https://www.pics.example/a/cat%20one.jpg?x=1', mediaType: 'image' });
+  await saveFromMenu({ srcUrl: 'https://cdn.example/media?format=webp', mediaType: 'image' });
+  await saveFromMenu({ srcUrl: 'blob:https://cdn.example/123', mediaType: 'video' });
+  eq('right-click save: name and folder; blob: addresses are left alone', attempts.map((a) => a.filename), ['BinDown/web/pics.example/cat one.jpg', 'BinDown/web/cdn.example/media.webp']);
+
+  out.insertAdjacentHTML('beforeend', `<h3 class="${results.every(Boolean) ? 'ok' : 'bad'}">${results.filter(Boolean).length}/${results.length} passed</h3>`);
+  document.title = results.every(Boolean) ? 'ALL PASS' : 'FAILURES';
+})().catch((e) => { out.insertAdjacentHTML('beforeend', '<div class="bad">FAIL threw: ' + e.stack + '</div>'); document.title = 'FAILURES'; });
+</script>
+</body></html>

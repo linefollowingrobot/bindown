@@ -33,6 +33,31 @@ Reload the extension and refresh the site tab after every rebuild. Log in to the
 | Reddit | images, galleries, GIFs, v.redd.it videos, RedGIFs links | - | the post's `.json` |
 | RedGIFs | videos (HD) | - | RedGIFs API via the background script |
 
+## Any other website
+
+Hover any picture or video, including videos in embedded players, and click the round button. Files go to `Downloads/<root>/web/<site>/`.
+
+- **Pictures:** `<img>` (the largest `srcset` / linked original), CSS backgrounds, canvas and inline SVG.
+- **Videos:** plain files, HLS (`.m3u8`) and DASH (`.mpd`) streams. When there are several qualities you get a list to pick from. Streams open a BinDown tab that downloads and assembles them; keep it open until it finishes.
+- **Output:** MP4 where the stream is MP4-based (separate video and audio are joined). Older MPEG-TS streams save as `.ts` (plays in VLC), and their separate audio, if any, as a second file.
+- **Part of a video:** type *From* / *To* times in the list (HLS, DASH and the helper). Cuts fall on segment edges, a few seconds apart. Plain files can't be cut.
+- **Live streams (HLS / DASH):** choose how many seconds before now (limited to what the server still keeps) and after now. The BinDown tab records them; *Stop now and save* ends early.
+- **Record it while it plays:** the fallback for any unprotected video, including WebRTC streams. Real time only, and some cross-site videos refuse it.
+- **Not supported:** DRM-protected video (Netflix, Prime Video, Disney+, Spotify and the like).
+
+## Right-click
+
+Right-click a picture, video or audio file and choose **Download with BinDown**. This works even before website access is allowed. Videos whose player hides the address (streams) need the hover button instead.
+
+## No button anywhere? (Firefox)
+
+Firefox keeps access to websites switched off, always so after updating or reloading an older BinDown. A red **!** then shows on the toolbar icon, and a page opens with an **Allow on all websites** button.
+
+## YouTube
+
+Hover the video, click the button and choose **Record it while it plays**. It records at normal speed, in the quality now playing; *From* / *To* jump to that part first. Keep the tab visible and skip no ads into it (whatever plays is recorded). BinDown does not fetch YouTube's streams directly: that needs outside tools, and this extension installs nothing.
+Downloading from YouTube is against its terms (use it for your own or permitted videos), and extension stores reject add-ons that do it.
+
 ## Reposts, retweets and duplicates
 
 In "Download all" (Reddit, X, Pinterest, RedGIFs) the same picture or video is saved **only once**, even when many posts contain it (a reposted Reddit GIF, a retweeted video, a repin). It recognises the media itself (Reddit/imgur/Twitter/Pinterest media ids, RedGIFs id + quality), remembers across runs, and still marks the repeat post as done. Toggle it, or clear the memory, in the toolbar popup. A single click on a post always saves what you asked for.

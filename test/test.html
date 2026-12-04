@@ -12,7 +12,7 @@ window.store = { 'done': ['1', '2', '3'], media: new Set() };
 window.fetchTextReply = '';
 window.fetchJsonReply = null;
 globalThis.chrome = {
-  runtime: { sendMessage: async (m) => {
+  runtime: { id: 'bindown-test', sendMessage: async (m) => {
     calls.push(m);
     if (m.type === 'bd:getDone') return store.done;
     if (m.type === 'bd:sleep') return {};
@@ -21,6 +21,10 @@ globalThis.chrome = {
     if (m.type === 'bd:markDone') return {};
     if (m.type === 'bd:imgSeen') { const P = BinDown.phash, st = (window.imgStore = window.imgStore || []); const i = st.findIndex(x => P.similar(m.item, x)); if (i >= 0 && !P.better(m.item, st[i])) return 'dup'; if (i >= 0) st[i] = m.item; else st.push(m.item); return i >= 0 ? 'better' : 'new'; }
     if (m.type === 'bd:imgForget') { window.imgStore = (window.imgStore || []).filter(x => !(m.names || []).includes(x.name)); return {}; }
+    // a fake Downloads folder as the download history shows it: disk['bdsmlr/blog'] = [{ name, exists }]
+    if (m.type === 'bd:savedNames') return (window.disk || {})[String(m.folder).toLowerCase()] || [];
+    if (m.type === 'bd:removeSaved') { const l = (window.disk || {})[String(m.folder).toLowerCase()] || []; const f = l.find(x => x.name.toLowerCase() === String(m.name).toLowerCase() && x.exists); if (f) f.exists = false; return { removed: f ? 1 : 0 }; }
+    if (m.type === 'bd:writeText') { (window.diskText = window.diskText || {})[String(m.folder).toLowerCase() + '/' + m.name] = m.text; return { ok: true }; }
     if (m.type === 'bd:fetchText') return window.fetchTextReply;
     if (m.type === 'bd:fetchJson' && window.fetchJsonReply) { const r = window.fetchJsonReply(m); if (r instanceof Error) return { error: r.message }; return r; }
     if (m.type === 'bd:download' && !window.dialogMode) (m.files || []).forEach(f => f.key && store.media.add(f.key)); // the real background remembers saved media
@@ -44,6 +48,8 @@ globalThis.chrome = {
 <script src="../src/content/sites/twitter.js"></script>
 <script src="../src/content/sites/redgifs.js"></script>
 <script src="../src/content/phash.js"></script>
+<script src="../src/content/common/gif-encoder.js"></script>
+<script src="../src/content/common/gifify.js"></script>
 <script src="../src/content/sites/bdsmlr.js"></script>
 <script>
 const BD = BinDown, out = document.getElementById('out');
@@ -123,18 +129,66 @@ const fake = { platform: 'demo', label: 'Demo', detectTarget() { return null; },
 BD.register(fake);
 document.addEventListener('DOMContentLoaded', () => {
 document.querySelector('#bindown-root').shadowRoot.querySelector('.fab').click();
+// A private log just for this job's own downloads - `calls` is one global log shared with every other test on this
+// page (several of which reset it with `calls.length = 0`), including ones that happen to run concurrently with
+// this job, so filtering `calls` itself can lose entries that belong to this job to an unrelated test's reset.
+const demoCalls = [];
+const origSend = chrome.runtime.sendMessage;
+chrome.runtime.sendMessage = (m) => {
+  if (m && m.type === 'bd:download' && m.folder === 'demo') demoCalls.push(m);
+  return origSend(m);
+};
 setTimeout(() => {
   const root = document.querySelector('#bindown-root').shadowRoot;
   root.querySelector('.act').click(); // start bulk
 }, 100);
-setTimeout(() => {
-  const dl = calls.filter(c => c.type === 'bd:download' && c.record);
+// Wait for the job to actually finish, AND for the (separate, ever-growing) rest of the test suite below to have run -
+// rather than racing a fixed timer, whose "long enough" margin only shrinks as more tests get added over time.
+const waitUntil = (test) => new Promise((resolve) => {
+  const t0 = Date.now();
+  const poll = () => {
+    if (test() || Date.now() - t0 > 20000) return resolve(); // give up past 20s - the eq()s below will show what's wrong
+    setTimeout(poll, 100);
+  };
+  poll();
+});
+setTimeout(async () => {
+  await Promise.all([waitUntil(() => BD.job && BD.job.status === 'finished'), waitUntil(() => window.__newFeaturesDone)]);
+  chrome.runtime.sendMessage = origSend;
+  const dl = demoCalls;
   eq('bulk skipped already-downloaded ids 1-3 (7 downloads)', dl.length, 7);
   eq('bulk first downloaded id is 4', dl.map(c => c.record.id).sort((a,b)=>a-b)[0], '4');
   eq('bulk job stats', [BD.job.stats.done, BD.job.stats.skipped, BD.job.stats.files, BD.job.status], [7, 3, 14, 'finished']);
+  // the runner with a record file: skips what the folder's file names / record list, and a repost whose ORIGINAL was
+  // downloaded; saves the rest, marks the original done too, and writes each folder's record
+  {
+    window.disk = { 'bdsmlr/ledgerblog': [{ name: '501_x.jpg', exists: false }], 'bdsmlr/origblog': [{ name: '9001_y.jpg', exists: false }] };
+    window.diskText = {};
+    const seen = [];
+    const before = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = (m) => { if (m && (m.type === 'bd:download' || m.type === 'bd:markDone')) seen.push(m); return before(m); };
+    const mk = (id, folder, pid) => ({ platform: 'bdsmlr', owner: 'x', id: pid || id, folder, files: [{ url: `https://ocdn012.bdsmlr.com/uploads/runner/${id}.jpg`, name: `${pid || id}_z.jpg` }] });
+    await BD.runBulk({ label: 'runner', plan: async () => ({
+      title: 'runner', platform: 'bdsmlr', owner: 'ledgerblog', folder: 'bdsmlr/ledgerblog', recordPlatform: 'bdsmlr',
+      ledger: { idFromName: (n) => (/^(\d{3,})_/.exec(n) || [])[1] || null },
+      async *iterate() {
+        yield { id: '501', getPost: async () => mk('501', 'bdsmlr/ledgerblog') }; // file name in the folder says done (even deleted)
+        yield { id: '502', getPost: async () => mk('502', 'bdsmlr/ledgerblog') }; // new
+        yield { id: '503', also: { owner: 'origblog', id: '9001', folder: 'bdsmlr/origblog' }, getPost: async () => mk('503', 'bdsmlr/origblog', '9001') }; // its original is in origblog's folder already
+        yield { id: '504', also: { owner: 'origblog', id: '9002', folder: 'bdsmlr/origblog' }, getPost: async () => mk('504', 'bdsmlr/origblog', '9002') }; // new repost
+      } }) });
+    chrome.runtime.sendMessage = before;
+    const dls = seen.filter((m) => m.type === 'bd:download').map((m) => m.folder + '/' + m.files[0].name).sort(); // (2 posts download at once: any order)
+    const originMarked = seen.some((m) => m.type === 'bd:markDone' && m.record.owner === 'origblog' && m.record.id === '9002');
+    const own = BD.parseLedger(window.diskText['bdsmlr/ledgerblog/bindown-downloaded.txt']);
+    const orig = BD.parseLedger(window.diskText['bdsmlr/origblog/bindown-downloaded.txt']);
+    eq('runner + record file: skips 501 (in the folder) and 503 (its original was saved); saves 502 and repost 504 into the original\'s folder', [dls, BD.job.stats.skipped, BD.job.stats.done], [['bdsmlr/ledgerblog/502_z.jpg', 'bdsmlr/origblog/9002_z.jpg'], 2, 2]);
+    eq('runner + record file: the original post is marked done too, and each folder\'s record lists what is in it', [originMarked, own.includes('501') && own.includes('502'), orig.includes('9001') && orig.includes('9002')], [true, true, true]);
+    window.disk = {};
+  }
   out.insertAdjacentHTML('beforeend', `<h3 id="summary" class="${results.every(Boolean) ? 'ok' : 'bad'}">${results.filter(Boolean).length}/${results.length} passed</h3>`);
   document.title = results.every(Boolean) ? 'ALL PASS' : 'FAILURES';
-}, 6000);
+}, 300);
 });
 </script>
 <script>
@@ -170,6 +224,9 @@ setTimeout(() => {
   let err = null; try { await reddit.plan(noJob, { targets: '' }); } catch (e) { err = e.message; }
   eq('Reddit bulk: no target -> clear error', /at least one subreddit/.test(err), true);
   window.fetch = realFetch;
+  // clicking "Download subreddits/profiles" with nothing changed must mean everything, not a quiet 100-post cap
+  const limitOpt = BD.sites.reddit.context().bulks[0].options.find((o) => o.key === 'limit');
+  eq('Reddit bulk: the post-count field defaults to "all"', limitOpt.default, 'all');
   // Reddit post with a RedGIFs link resolves via redgifs, others stay as files
   eq('Reddit redgifs id', RD.filesFromData({ id: 'x', subreddit: 's', url_overridden_by_dest: 'https://redgifs.com/watch/AbcDef' }).redgif, 'abcdef');
   // RedGIFs variants + quality pick
@@ -196,6 +253,19 @@ setTimeout(() => {
   const U = BD.util;
   eq('mediaKey reddit/imgur/pin/x', [U.mediaKey('https://i.redd.it/abc123.jpg'), U.mediaKey('https://preview.redd.it/my-pic-9z.png?width=640&s=x'), U.mediaKey('https://v.redd.it/vid99/DASH_720.mp4?source=fallback'), U.mediaKey('https://v.redd.it/vid99/DASH_AUDIO_128.mp4'), U.mediaKey('https://i.imgur.com/Qw3rTy.jpg'), U.mediaKey('https://i.pinimg.com/originals/ab/cd/ef/abcdef0123456789abcdef0123456789.jpg'), U.mediaKey('https://pbs.twimg.com/media/Gabc_-1x?format=jpg&name=orig'), U.mediaKey('https://video.twimg.com/ext_tw_video/1234567890/pu/vid/avc1/1280x720/a.mp4?tag=12'), U.mediaKey('https://video.twimg.com/tweet_video/GifName.mp4'), U.mediaKey('https://example.com/a.jpg')],
     ['reddit:img:abc123', 'reddit:img:my-pic-9z', 'reddit:vid:vid99', 'reddit:vid:vid99', 'imgur:Qw3rTy', 'pin:abcdef0123456789abcdef0123456789', 'x:img:Gabc_-1x', 'x:vid:1234567890', 'x:vid:GifName', null]);
+  // bdsmlr: a reblog is a SEPARATE post on a different blog, but the picture/video file itself is served from the same
+  // shared CDN path either way - so the same upload is recognised as the same media no matter which blog shows it.
+  eq('mediaKey bdsmlr: same upload, different signed query / different blog context -> same key', [
+    U.mediaKey('https://ocdn012.bdsmlr.com/uploads/photos/2026/10/427075/bdsmlr-427075-COcQ8OFOXo.jpeg?e=1795461954&t=aaa&cb=1'),
+    U.mediaKey('https://ocdn012.bdsmlr.com/uploads/photos/2026/10/427075/bdsmlr-427075-COcQ8OFOXo.jpeg?e=1800000000&t=bbb&cb=2'),
+  ], [
+    'bdsmlr:/uploads/photos/2026/10/427075/bdsmlr-427075-cocq8ofoxo.jpeg',
+    'bdsmlr:/uploads/photos/2026/10/427075/bdsmlr-427075-cocq8ofoxo.jpeg',
+  ]);
+  eq('mediaKey bdsmlr: a different upload -> a different key; a non-CDN bdsmlr page url -> null', [
+    U.mediaKey('https://ocdn013.bdsmlr.com/uploads/photos/2026/10/999999/bdsmlr-999999-other.jpeg?e=1') !== U.mediaKey('https://ocdn012.bdsmlr.com/uploads/photos/2026/10/427075/bdsmlr-427075-COcQ8OFOXo.jpeg?e=1'),
+    U.mediaKey('https://someblog.bdsmlr.com/post/123'),
+  ], [true, null]);
   store.media.clear(); calls.length = 0;
   const pp = (id, urls) => ({ platform: 'reddit', owner: 'reddit', id, folder: 'reddit/pics', record: { platform: 'reddit', owner: 'reddit', id }, files: urls.map((u, i) => ({ url: u, name: id + '_' + i + '.jpg' })) });
   const r1 = await BD.saveFiles(pp('r_a/1', ['https://i.redd.it/aaa.jpg', 'https://i.redd.it/bbb.jpg']), { dedupe: true });
@@ -255,12 +325,14 @@ setTimeout(() => {
   IG.remember({ pk: '13', taken_at: 30, user: { username: 'other' }, image_versions2: { candidates: [{ url: 'https://x.cdninstagram.com/s3.jpg', width: 5 }] } });
   const sp = await IG.storyPlan('natgeo'); const sids = []; for await (const e of sp.iterate()) sids.push([e.id, (await e.getPost()).files[0].name.split('_').pop()]);
   eq('IG stories: only that user, oldest first', [sp.total, sp.folder, sids], [2, 'natgeo/stories', [['story_12', '12.mp4'], ['story_11', '11.jpg']]]);
-  // Blobs: files with a Blob are carried through saveFiles (downloads path turns them into object URLs)
+  // Blobs: files with a Blob go to the background AS A BLOB, not turned into a blob: URL here - such a URL would
+  // only resolve inside this page, and chrome.downloads.download() (which needs to read it) runs in the background.
   calls.length = 0;
   const post = { platform: 'whatsapp', owner: 'status', id: 'w1', folder: 'whatsapp', files: [{ name: 'a.jpg', blob: new Blob(['x'], { type: 'image/jpeg' }) }] };
   await BD.saveFiles(post);
   const sent = calls.find(c => c.type === 'bd:download');
-  eq('Blob file sent to downloads as a blob: URL', [sent.files[0].name, sent.files[0].url.startsWith('blob:'), 'blob' in sent.files[0]], ['a.jpg', true, false]);
+  // (Chrome's messaging turns a Blob into an empty {}, so in Chrome it travels as a data: URL holding the same bytes)
+  eq('file made in the page: sent as its bytes (Chrome: a data: URL), never as a page-scoped blob: URL', [sent.files[0].name, sent.files[0].dataUrl, 'url' in sent.files[0], 'blob' in sent.files[0]], ['a.jpg', 'data:image/jpeg;base64,eA==', false, false]);
   eq('extFromMime', [BD.util.extFromMime('image/jpeg', '.x'), BD.util.extFromMime('video/mp4; codecs=avc1', '.x'), BD.util.extFromMime('what/ever', '.x')], ['.jpg', '.mp4', '.x']);
   // ---- RedGIFs feed: each item is identified from itself, not from the address bar (which keeps the first id) ----
   const RG = BD.sites.redgifs.__test;
@@ -319,6 +391,25 @@ setTimeout(() => {
   eq('similar filter: worse copy skipped now, videos untouched', [f3.files.map(f => f.name), f3.skipped], [['x.mp4'], 1]);
   const f4 = await BD.phash.filterFiles([{ url: 'https://i/broken.jpg', name: 'broken.jpg' }], async () => { throw new Error('CORS'); });
   eq('similar filter: fails open when the picture cannot be read', f4.files.map(f => f.name), ['broken.jpg']);
+  // A video bdsmlr saved as an mp4 that gifify.js (see that file) re-encoded into a real .gif - already a Blob with
+  // no url by the time it gets here, same shape the GIF encoder itself produces. Still a picture: its look-alikes
+  // must be caught the same as any jpeg/png's, not skipped outright just for being a GIF.
+  async function mkGifLike(w, h, seed) {
+    const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+    const g2 = x.createLinearGradient(0, 0, w, h); g2.addColorStop(0, seed ? '#223' : '#eee'); g2.addColorStop(1, seed ? '#fd5' : '#124'); x.fillStyle = g2; x.fillRect(0, 0, w, h);
+    x.fillStyle = seed ? '#c22' : '#2a6'; x.beginPath(); x.arc(w * (seed ? 0.7 : 0.3), h * 0.4, h * 0.25, 0, 7); x.fill();
+    x.fillStyle = seed ? '#00a' : '#fa0'; x.fillRect(w * (seed ? 0.1 : 0.5), h * (seed ? 0.6 : 0.1), w * 0.3, h * 0.2);
+    return BD.gif.encode({ width: w, height: h, frames: [{ rgba: x.getImageData(0, 0, w, h).data, delayCs: 10 }], loop: false });
+  }
+  const gifLikeA = await mkGifLike(160, 120, 0); // same look as A1/A2 above (seed 0)
+  const c3 = document.createElement('canvas'); c3.width = 160; c3.height = 120; const x3 = c3.getContext('2d');
+  x3.fillStyle = '#222'; x3.fillRect(0, 0, 160, 120); // a checkerboard: nothing like A1/A2/B1 above, nor like each other
+  x3.fillStyle = '#eee'; for (let gy = 0; gy < 120; gy += 20) for (let gx = (gy / 20) % 2 ? 0 : 20; gx < 160; gx += 40) x3.fillRect(gx, gy, 20, 20);
+  const gifLikeOther = BD.gif.encode({ width: 160, height: 120, frames: [{ rgba: x3.getImageData(0, 0, 160, 120).data, delayCs: 10 }], loop: false }); // a genuinely different picture, never seen before
+  const fg1 = await BD.phash.filterFiles([{ name: 'converted.gif', blob: gifLikeA }], fetcher);
+  eq('similar filter: a converted GIF that looks like an already-saved picture is skipped too', [fg1.files.map(f => f.name), fg1.skipped], [[], 1]);
+  const fg2 = await BD.phash.filterFiles([{ name: 'converted-new.gif', blob: gifLikeOther }], fetcher);
+  eq('similar filter: a genuinely new GIF is still saved (not skipped just for being a GIF)', fg2.files.map(f => f.name), ['converted-new.gif']);
   // end to end through saveFiles: second post with a look-alike is a pure duplicate
   window.imgStore = [];
   const fetchBlobReal = BD.fetchBlob; BD.fetchBlob = async (u) => ({ blob: blobs[u] });
@@ -331,49 +422,532 @@ setTimeout(() => {
   // shadow-piercing query/ascend code is exercised for real, not just against plain HTML. ----
   const BM = BD.sites.bdsmlr.__test;
   eq('bdsmlr blog from address', [BM.blogFromLocation('someblog.bdsmlr.com', '/'), BM.blogFromLocation('bdsmlr.com', '/blog/other'), BM.blogFromLocation('bdsmlr.com', '/login'), BM.blogFromLocation('bdsmlr.com', '/feed/for/you'), BM.blogFromLocation('www.bdsmlr.com', '/')], ['someblog', 'other', null, null, null]);
-  function mkBdsmlrPost(id, owner, imgs) {
+  // bdsmlr.com/archive/<name> (every post of that blog, its own infinite scroll) must resolve to a blog too, same as
+  // bdsmlr.com/<name> or /blog/<name> - this is what makes "download everything" work from the archive page.
+  eq('bdsmlr blog from address: the archive page, with and without its own query string', [BM.blogFromLocation('bdsmlr.com', '/archive/tonyflags'), BM.blogFromLocation('bdsmlr.com', '/archive/tonyflags?sort=newest&page=2')], ['tonyflags', 'tonyflags']);
+  // items: [{trueSrc, internal:'img'|'video', internalSrc?}]. `trueSrc` simulates <media-renderer>'s own `.src`
+  // property (a lit getter on the real site) - the original file. `internal` simulates what it actually renders for
+  // playback, which for many "GIF" posts is a DIFFERENT, bdsmlr-generated .mp4 (smoother autoplay) - that's exactly
+  // the substitution BinDown must see through to save the real GIF rather than that generated video.
+  function mkBdsmlrPost(id, owner, items) {
     const host = document.createElement('post-feed-item');
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `<article class="card"><header><a class="blog-name" href="/blog/${owner}"></a></header><div class="content-block" data-content-block="html"><a class="card-overlay-link" href="/post/${id}"></a></div><div class="media-gallery"></div></article>`;
     const gallery = root.querySelector('.media-gallery');
-    for (const src of imgs) {
+    for (const it of items) {
       const mr = document.createElement('media-renderer');
+      mr.style.cssText = 'display:block;width:300px;height:200px'; // real layout size (the real addresses 404 in this test)
+      if (it.trueSrc !== undefined) Object.defineProperty(mr, 'src', { value: it.trueSrc, configurable: true });
       const mroot = mr.attachShadow({ mode: 'open' });
-      const img = document.createElement('img');
-      img.src = src;
-      Object.defineProperty(img, 'naturalWidth', { value: 800 }); // stands in for "this picture is big enough to count"
-      mroot.append(img);
+      const innerSrc = it.internalSrc || it.trueSrc;
+      if (innerSrc) {
+        const inner = document.createElement(it.internal || 'img');
+        inner.src = innerSrc;
+        mroot.append(inner);
+      }
       gallery.append(mr);
     }
     document.body.append(host);
     return host;
   }
-  const bm1 = mkBdsmlrPost('878262610', 'modern-white-marriage', ['https://ocdn.bdsmlr.com/a.gif?e=1&t=x', 'https://ocdn.bdsmlr.com/b.gif?e=1&t=y']);
-  const bm2 = mkBdsmlrPost('878262572', 'BlackMasterDemanding', ['https://ocdn.bdsmlr.com/c.jpg?e=1&t=z']);
-  // a post not yet rendered its media (lazily loaded, still below the fold) - must be skipped, not crash the scan
-  const bm3 = mkBdsmlrPost('878262500', 'someone', []);
+  // bdsmlr also bundles several SEPARATE posts into one grid-style block (e.g. "people you follow liked these") -
+  // a different custom element (<activity-item>, not <post-feed-item>), with no /blog/name link at all: the owner
+  // only comes from a <blog-identity> element's own `.blogName` property.
+  function mkActivityGridItem(id, ownerName, trueSrc) {
+    const host = document.createElement('activity-item');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<article class="card"><a class="card-overlay-link" href="/post/${id}"></a><div class="media-container"></div><div class="card-info"><span class="blog-chip"></span></div></article>`;
+    const bi = document.createElement('blog-identity');
+    Object.defineProperty(bi, 'blogName', { value: ownerName, configurable: true });
+    root.querySelector('.blog-chip').append(bi);
+    const mr = document.createElement('media-renderer');
+    mr.style.cssText = 'display:block;width:135px;height:135px'; // bdsmlr's real activity-grid thumbnails are ~135px
+    Object.defineProperty(mr, 'src', { value: trueSrc, configurable: true });
+    root.querySelector('.media-container').append(mr);
+    document.body.append(host);
+    return host;
+  }
+  const bm1 = mkBdsmlrPost('878262610', 'modern-white-marriage', [
+    { trueSrc: 'https://ocdn.bdsmlr.com/a.gif?e=1&t=x', internal: 'video', internalSrc: 'https://ocdn.bdsmlr.com/a.mp4?e=1&t=xx' }, // the bug case: real file is a GIF, bdsmlr shows a generated mp4
+    { trueSrc: 'https://ocdn.bdsmlr.com/b.gif?e=1&t=y', internal: 'img' },
+  ]);
+  const bm2 = mkBdsmlrPost('878262572', 'BlackMasterDemanding', [{ trueSrc: 'https://ocdn.bdsmlr.com/c.jpg?e=1&t=z', internal: 'img' }]);
+  // a post whose <media-renderer> exists but hasn't been given its data yet (lazily loaded) - must be skipped, not
+  // crash the scan; it's still a real post structurally (has a post link + a media-renderer), just not resolvable yet
+  const bm3 = mkBdsmlrPost('878262500', 'someone', [{}]);
+  // no `.src` property at all (defensive case) - falls back to whatever is actually rendered internally
+  const bm4 = mkBdsmlrPost('878262999', 'fallbackowner', [{ internal: 'img', internalSrc: 'https://ocdn.bdsmlr.com/d.webp?e=1&t=w' }]);
+  // a post bundled into an activity grid, not the normal feed
+  const bm5 = mkActivityGridItem('878263111', 'SomeOtherBlog', 'https://ocdn.bdsmlr.com/e.jpg?e=1&t=q');
   const hosts = BM.postHosts();
-  eq('bdsmlr: finds every <post-feed-item>, through shadow DOM', hosts.length, 3);
+  eq('bdsmlr: finds every post, whatever custom element bdsmlr wraps it in (<post-feed-item> or an <activity-item> grid)', hosts.length, 5);
   const posts = hosts.map((h) => { try { return BM.postFromElement(h, null); } catch (e) { return { error: e.message }; } });
-  eq('bdsmlr: per-post owner (not one blog-wide owner), id from the overlay link, carousel-aware names', posts.map((p) => [p.owner, p.id, (p.files || []).map((f) => f.name)]), [
+  eq('bdsmlr: downloads the true GIF (not the mp4 bdsmlr generates for smoother autoplay); per-post owner; carousel names', posts.map((p) => [p.owner, p.id, (p.files || []).map((f) => f.name)]), [
     ['modern-white-marriage', '878262610', ['878262610_1of2_a.gif', '878262610_2of2_b.gif']],
     ['BlackMasterDemanding', '878262572', ['878262572_c.jpg']],
     [undefined, undefined, []],
+    ['fallbackowner', '878262999', ['878262999_d.webp']],
+    ['SomeOtherBlog', '878263111', ['878263111_e.jpg']],
   ]);
-  eq('bdsmlr: a post with no media loaded yet fails cleanly (bulkPlan just skips it)', /No picture or video/.test(posts[2].error), true);
+  eq('bdsmlr: a post whose media has not loaded yet fails cleanly (bulkPlan just skips it)', /No picture or video/.test(posts[2].error), true);
+  // the true original can be gone from bdsmlr's servers (Chrome: SERVER_BAD_CONTENT) while the copy the page shows
+  // still exists - each file carries that copy as a fallback, named for what it actually is
+  eq('bdsmlr: a file carries the copy the page is showing as its fallback; one with no other copy carries none', [posts[0].files[0].fallbacks, posts[1].files[0].fallbacks], [[{ url: 'https://ocdn.bdsmlr.com/a.mp4?e=1&t=xx', name: '878262610_1of2_a.mp4' }], undefined]);
+  eq('bdsmlr: an <activity-item>\'s owner comes from <blog-identity>.blogName, not a /blog/ link', BM.blogOf(bm5.shadowRoot), 'SomeOtherBlog');
+  eq('bdsmlr: video detected from the real file\'s own extension', [BM.isVideoUrl('https://x/a.mp4'), BM.isVideoUrl('https://x/a.gif'), BM.isVideoUrl('https://x/a.webm?x=1')], [true, false, true]);
+  // bdsmlr's real scrollbar can be on the page itself (narrow layouts) or on an inner content pane (wider ones) -
+  // the bulk download loop must scroll whichever one actually scrolls, or it silently never loads more on a layout
+  // where the page itself doesn't move.
+  const scrollWrap = document.createElement('div');
+  scrollWrap.style.cssText = 'height:300px;overflow-y:auto;';
+  const scrollInner = document.createElement('div');
+  scrollInner.style.cssText = 'height:2000px;';
+  const innerPost = document.createElement('div');
+  scrollInner.append(innerPost);
+  scrollWrap.append(scrollInner);
+  document.body.append(scrollWrap);
+  eq('bdsmlr: scrollableAncestor finds an inner scrolling pane, not just the page', BM.scrollableAncestor(innerPost) === scrollWrap, true);
+  scrollWrap.remove();
+  const plainPost = document.createElement('div');
+  document.body.append(plainPost);
+  eq('bdsmlr: scrollableAncestor falls back to the page itself when nothing in between scrolls', BM.scrollableAncestor(plainPost) === (document.scrollingElement || document.documentElement), true);
+  plainPost.remove();
+  // bdsmlr's archive view can switch to a plain prev/next pager instead of auto-loading - via its own on/off
+  // toggle, or in a view mode that never had a toggle at all. ensureInfiniteScroll/clickNextIfPresent are what
+  // keep the bulk loop working either way (see bulkPlan).
+  function mkToggle(active) {
+    const host = document.createElement('infinite-scroll-toggle');
+    const root = host.attachShadow({ mode: 'open' });
+    const btn = document.createElement('button');
+    btn.setAttribute('aria-label', active ? 'Disable infinite scroll' : 'Enable infinite scroll');
+    btn.setAttribute('aria-pressed', String(!!active));
+    if (active) btn.classList.add('active');
+    let clicks = 0;
+    btn.addEventListener('click', () => clicks++);
+    root.append(btn);
+    document.body.append(host);
+    return { host, clicks: () => clicks };
+  }
+  const toggleOff = mkToggle(false);
+  BM.ensureInfiniteScroll();
+  eq('bdsmlr: ensureInfiniteScroll turns it back on when it was off', toggleOff.clicks(), 1);
+  toggleOff.host.remove();
+  const toggleOn = mkToggle(true);
+  BM.ensureInfiniteScroll();
+  eq('bdsmlr: ensureInfiniteScroll leaves it alone when already on (a second click would turn it back off)', toggleOn.clicks(), 0);
+  toggleOn.host.remove();
+
+  let nextClicked = 0;
+  const pagerNoise = document.createElement('button'); pagerNoise.textContent = 'Settings'; document.body.append(pagerNoise);
+  const disabledNext = document.createElement('button'); disabledNext.textContent = 'Next'; disabledNext.disabled = true; document.body.append(disabledNext);
+  const realNext = document.createElement('button'); realNext.textContent = 'Next page'; realNext.addEventListener('click', () => nextClicked++); document.body.append(realNext);
+  eq('bdsmlr: clickNextIfPresent clicks a real, enabled next/older/load-more control, skipping disabled or unrelated ones', [BM.clickNextIfPresent(), nextClicked], [true, 1]);
+  [pagerNoise, disabledNext, realNext].forEach((el) => el.remove());
+  const onlyNoise = document.createElement('button'); onlyNoise.textContent = 'Settings'; document.body.append(onlyNoise);
+  eq('bdsmlr: clickNextIfPresent does nothing when there is no pager at all', BM.clickNextIfPresent(), false);
+  onlyNoise.remove();
+
+  // ---- bdsmlr "download everything" via its own API (list-blog-activity) - shapes taken from the real responses ----
+  const gifItem = (n) => ({ kind: 1, original: { url: `https://ocdn012.bdsmlr.com/uploads/photos/2026/07/1/${n}.gif?e=1&t=a` }, alternates: [{ mimeType: 'video/mp4', url: `https://ocdn012.bdsmlr.com/uploads/photos/2026/07/1/${n}.mp4?e=1&t=b` }, { mimeType: 'video/mp4', url: `https://ocdn012.bdsmlr.com/uploads/photos/2026/07/1/${n}.mp4?e=1&t=b` }] });
+  const apiGif = BM.postFromApi({ id: 873042977, blogName: 'Milking4cum', mediaRepresentation: { items: [gifItem('g1')] } }, 'x');
+  eq('bdsmlr API: a GIF post saves the original .gif, with its (sometimes missing) .mp4 copy only as a fallback, listed once', [apiGif.id, apiGif.owner, apiGif.files[0].url.split('?')[0].split('/').pop(), apiGif.files[0].name, apiGif.files[0].gifCandidate, apiGif.files[0].fallbacks.map((f) => f.name)], ['873042977', 'Milking4cum', 'g1.gif', '873042977_g1.gif', false, ['873042977_g1.mp4']]);
+  const apiVid = BM.postFromApi({ id: 5, blogName: 'b', mediaRepresentation: { items: [{ kind: 2, original: { url: 'https://ocdn012.bdsmlr.com/uploads/videos/v.mp4?e=1' }, alternates: [], poster: { url: 'https://ocdn012.bdsmlr.com/uploads/videos/p.jpg' } }] } }, 'x');
+  eq('bdsmlr API: a video saves the video itself (not its poster) and is offered to the silent-clip-to-GIF check', [apiVid.files.length, apiVid.files[0].name, apiVid.files[0].gifCandidate, apiVid.files[0].fallbacks], [1, '5_v.mp4', true, undefined]);
+  const apiSet = BM.postFromApi({ id: 7, blogName: 'b', mediaRepresentation: { items: [gifItem('a'), gifItem('b'), gifItem('c')] } }, 'x');
+  eq('bdsmlr API: a photo set is numbered like a carousel; a text-only post is skipped', [apiSet.files.map((f) => f.name), BM.postFromApi({ id: 8, mediaRepresentation: { items: [] } }, 'x')], [['7_1of3_a.gif', '7_2of3_b.gif', '7_3of3_c.gif'], null]);
+
+  // A fake bdsmlr API with the real one's quirks: newest first, 'when' narrows to a year/month/day, and any one
+  // listing only ever shows its newest 500 results (page 26 comes back empty while still claiming hasMore).
+  function fakeBdsmlrApi(dataset, opts) {
+    const calls = [];
+    let fails = (opts && opts.failFirst) || 0;
+    const realF = window.fetch;
+    window.fetch = async (url, o) => {
+      if (!String(url).startsWith('https://api-prod.bdsmlr.com/')) return realF(url, o);
+      const b = JSON.parse(o.body);
+      calls.push(b);
+      if (opts && opts.status) return new Response('{"error":"unauthorized"}', { status: opts.status });
+      if (fails > 0) { fails--; return new Response('busy', { status: 503 }); }
+      if (b.post_id) { // get-post-detail
+        const p = dataset.find((x) => x.id === b.post_id);
+        return new Response(JSON.stringify({ post: p && p.detail }), { status: p ? 200 : 404 });
+      }
+      // while "warming", the real API ignores page and date and always answers with the newest 20
+      const warming = opts && opts.warm > 0 && opts.warm-- > 0;
+      const list = warming ? dataset : dataset.filter((p) => !b.when || p.day.startsWith(b.when));
+      const start = warming ? 0 : (b.page - 1) * b.page_size;
+      const posts = start >= 500 ? [] : list.slice(start, Math.min(start + b.page_size, 500));
+      const toApi = (p) => ({ id: p.id, blogName: 'big', createdAtUnix: Date.parse(p.day + 'T12:00:00Z') / 1000, ...(p.origin ? { originBlogName: p.origin.blog, originPostId: p.origin.id } : { originBlogName: 'big', originPostId: p.id }), mediaRepresentation: { items: [{ kind: 1, original: { url: `https://ocdn012.bdsmlr.com/uploads/photos/x/${p.id}.jpg?e=1` }, alternates: [] }] } });
+      return new Response(JSON.stringify({ hasMore: true, posts: posts.map(toApi) }), { status: 200 });
+    };
+    return { calls, restore: () => (window.fetch = realF) };
+  }
+  const days = (prefix, nDays, perDay, startId) => { const out = []; let id = startId; for (let d = nDays; d >= 1; d--) for (let k = 0; k < perDay; k++) out.push({ id: id--, day: `${prefix}-${String(d).padStart(2, '0')}` }); return out; };
+  const runPlan = async (blog, stopAt) => { const job = { gate: async () => {}, errors: [] }; const ids = []; const entries = []; const it = (await BM.bulkPlan(blog, async () => {})).iterate(job); for await (const e of it) { ids.push(e.id); entries.push(e); if (stopAt && e.id === stopAt) { await it.return(); break; } } return { ids, job, entries }; };
+
+  let api = fakeBdsmlrApi(days('2026-10', 9, 5, 100000), { failFirst: 1 }); // 45 posts, and one busy-server answer
+  let res = await runPlan('small');
+  api.restore();
+  eq('bdsmlr API: a small blog is read in full (3 pages), after retrying a busy server once', [res.ids.length, new Set(res.ids).size, api.calls.length, res.job.errors], [45, 45, 4, []]);
+
+  // 1000 posts: 600 in one month alone, so: whole-blog listing (500) -> 2026 (over 500) -> March (over 500) -> its days
+  api = fakeBdsmlrApi([...days('2026-03', 30, 20, 900000), ...days('2026-01', 20, 5, 800000), ...days('2025-06', 30, 10, 700000)]);
+  res = await runPlan('big');
+  api.restore();
+  eq('bdsmlr API: a blog past the 500-result ceiling is read year by year, month by month, day by day - every post, once', [res.ids.length, new Set(res.ids).size, res.job.errors], [1000, 1000, []]);
+
+  api = fakeBdsmlrApi(days('2026-02', 1, 520, 600000)); // 520 posts on a single day
+  res = await runPlan('oneday');
+  api.restore();
+  eq('bdsmlr API: more than 500 posts on one day is the one case it cannot fully list - and it says so', [res.ids.length, res.job.errors.length === 1 && /more than 500 posts on one day/.test(res.job.errors[0])], [500, true]);
+
+  // the API refusing (logged out, or bdsmlr changed it): falls back to scrolling the page, and says so
+  const fallbackPost = mkBdsmlrPost('900000123', 'fallbackblog', [{ trueSrc: 'https://ocdn.bdsmlr.com/fb.jpg?e=1', internal: 'img' }]);
+  api = fakeBdsmlrApi([], { status: 401 });
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true }); // the test tab itself may be in the background
+  res = await runPlan('fallbackblog', '900000123');
+  delete document.hidden;
+  api.restore();
+  fallbackPost.remove();
+  eq('bdsmlr API: when the API refuses, it falls back to collecting the posts shown on the page, and explains why', [res.ids.includes('900000123'), api.calls.length, /HTTP 401.*falling back/.test(res.job.errors[0] || '')], [true, 1, true]);
+
+  // ---- own posts first, reposts after - and each repost saved as its original (that blog's folder, that post's id) ----
+  {
+    const mixed = days('2026-10', 3, 10, 300000); // 30 posts, newest first
+    [1, 4, 9, 15, 22].forEach((i, k) => (mixed[i].origin = { blog: 'OtherBlog' + k, id: 5000 + k }));
+    api = fakeBdsmlrApi(mixed);
+    res = await runPlan('big');
+    api.restore();
+    const repostIds = [1, 4, 9, 15, 22].map((i) => String(mixed[i].id));
+    const firstRepostAt = res.ids.findIndex((id) => repostIds.includes(id));
+    eq('bdsmlr: every own post comes before any repost, and nothing is missed or doubled', [res.ids.length, new Set(res.ids).size, firstRepostAt, res.ids.slice(firstRepostAt).sort()], [30, 30, 25, repostIds.slice().sort()]);
+    const rp = res.entries.find((e) => e.id === repostIds[0]);
+    const rpPost = await rp.getPost();
+    eq('bdsmlr: a repost is saved into the ORIGINAL blog\'s folder, named by the original post id - and counts as done if that original was', [rpPost.folder, rpPost.id, rpPost.files[0].name.split('_')[0], rp.also], ['bdsmlr/OtherBlog0', '5000', '5000', { owner: 'OtherBlog0', id: '5000', folder: 'bdsmlr/OtherBlog0' }]);
+    const own = res.entries.find((e) => e.id === String(mixed[0].id));
+    eq('bdsmlr: the blog\'s own post stays in its own folder, under its own id', [(await own.getPost()).folder, own.also], ['bdsmlr/big', undefined]);
+    eq('bdsmlr: a repost whose original is gone stays with the blog it was found on', [BM.originOf({ id: 2, originPostId: 1, originBlogName: 'x', originBlogGone: true }), BM.originOf({ id: 2, originPostId: 1, originBlogName: 'x' })], [null, { owner: 'x', id: '1' }]);
+  }
+  // ---- download everything a search finds ----
+  eq('bdsmlr search: read from the address (search box, tag page); originals only unless the page says otherwise', [BM.searchFromLocation('/search', '?q=latex&variants=original'), BM.searchFromLocation('/search', '?q=%23red+boots'), BM.searchFromLocation('/tag/rope', ''), BM.searchFromLocation('/search', '?q=x&variants=all').variants, BM.searchFromLocation('/archive/x', '?q=y'), BM.searchFromLocation('/search', '?q=')], [{ q: 'latex', variants: [1] }, { q: 'red boots', variants: [1] }, { q: 'rope', variants: [1] }, [1, 2], null, null]);
+  {
+    const found = days('2026-10', 2, 12, 400000); // 24 results from different blogs, one a repost
+    found.forEach((p, i) => (p.blog = 'blog' + (i % 3)));
+    found[5].origin = { blog: 'FirstPoster', id: 7777 };
+    api = fakeBdsmlrApi(found);
+    const realFetch = window.fetch;
+    window.fetch = async (url, o) => { // results come from many blogs: give each its own blogName
+      const r = await realFetch(url, o);
+      if (!String(url).includes('search-posts-by-tag')) return r;
+      const j = await r.json();
+      j.posts.forEach((p) => { const f = found.find((x) => x.id === p.id); p.blogName = f.blog; if (!f.origin) p.originBlogName = f.blog; });
+      return new Response(JSON.stringify(j), { status: 200 });
+    };
+    const job = { gate: async () => {}, errors: [] };
+    const plan = await BM.searchPlan({ q: 'latex', variants: [1] }, async () => {});
+    const got = [];
+    for await (const e of plan.iterate(job)) got.push(e);
+    window.fetch = realFetch;
+    const searched = api.calls.filter((c) => c.tag_name === 'latex').length;
+    api.restore();
+    const first = got[0], rp = got.find((e) => e.id === String(found[5].id));
+    eq('bdsmlr search: every result, each to be saved in its own blog\'s folder - a repost in its original blog\'s - and counted as done for that blog', [got.length, searched > 0, first.also, (await rp.getPost()).folder, rp.also.id], [24, true, { owner: 'blog0', id: String(found[0].id), folder: 'bdsmlr/blog0' }, 'bdsmlr/FirstPoster', '7777']);
+  }
+  // while bdsmlr's index for a blog is still "warming" it ignores page and date - and must not look like a 20-post blog
+  api = fakeBdsmlrApi(days('2026-10', 9, 5, 100000), { warm: 3 });
+  res = await runPlan('small');
+  api.restore();
+  eq('bdsmlr: while bdsmlr is still preparing a blog (same 20 posts for every page), it waits and asks again - then gets all of it', [res.ids.length, new Set(res.ids).size, res.job.errors], [45, 45, []]);
+  // ---- clicking a post on the archive / search grid saves the WHOLE post, not just the one picture the grid shows ----
+  {
+    const items = ['p1', 'p2', 'p3'].map((n) => ({ kind: 1, original: { url: `https://ocdn012.bdsmlr.com/uploads/photos/x/${n}.jpg?e=1` }, alternates: [] }));
+    const gridPost = mkBdsmlrPost('910000001', 'gridblog', [{ trueSrc: 'https://ocdn012.bdsmlr.com/uploads/photos/x/p1.jpg?e=1', internal: 'img' }]);
+    api = fakeBdsmlrApi([{ id: 910000001, day: '2026-10-01', detail: { id: 910000001, blogName: 'gridblog', originBlogName: 'gridblog', originPostId: 910000001, mediaRepresentation: { items } } }]);
+    const whole = await BM.postFromHost(gridPost, null);
+    api.restore();
+    api = fakeBdsmlrApi([], { status: 500 });
+    const fromPage = await BM.postFromHost(gridPost, null);
+    api.restore();
+    gridPost.remove();
+    eq('bdsmlr: a click on a grid post fetches the whole post (3 pictures, not the 1 shown); without the API, what the page shows', [whole.files.map((f) => f.name), fromPage.files.length], [['910000001_1of3_p1.jpg', '910000001_2of3_p2.jpg', '910000001_3of3_p3.jpg'], 1]);
+  }
+  // ---- the GIF rule: no sound, 10 seconds or shorter ----
+  {
+    const G = BD.gifify;
+    eq('gif rule: silent and up to 10s (10.4s still counts as 10) is a GIF; sound, longer, or unknown sound is not', [G.isGifLike(false, 3), G.isGifLike(false, 10), G.isGifLike(false, 10.4), G.isGifLike(false, 11), G.isGifLike(true, 3), G.isGifLike(null, 3)], [true, true, true, false, false, false]);
+    const box = (type) => { const b = new Uint8Array(24); b.set([0x68, 0x64, 0x6c, 0x72], 4); b.set([...type].map((c) => c.charCodeAt(0)), 16); return b; };
+    const cat = (...parts) => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+    eq('gif rule: the sound check reads the mp4\'s own track list (works in a background tab too)', [G.mp4HasAudio(cat(box('vide'))), G.mp4HasAudio(cat(box('vide'), box('soun'))), G.mp4HasAudio(new Uint8Array(100))], [false, true, null]);
+  }
+  // ---- re-downloading a blog: old .mp4s of short silent clips become GIFs; the mp4 goes only after the GIF saved ----
+  {
+    const vidPost = (id) => BM.postFromApi({ id, blogName: 'gblog', mediaRepresentation: { items: [{ kind: 2, original: { url: `https://ocdn012.bdsmlr.com/uploads/videos/c${id}.mp4?e=1` }, alternates: [] }] } }, 'gblog');
+    const realConvert = BD.gifify.convert, realSave = BD.saveFiles;
+    let converted = 0, saveOk = true;
+    const saved = [];
+    BD.gifify.convert = async (f) => { converted++; return f.url.includes('c3.') ? { status: 'kept', file: f } : { status: 'converted', file: { ...f, blob: new Blob(['GIF']), url: undefined } }; };
+    BD.saveFiles = async (p) => { saved.push(p.files[0].name); return saveOk ? { ok: 1, failed: 0, errors: [] } : { ok: 0, failed: 1, errors: ['x'] }; };
+    store.media.clear();
+    window.disk = { 'bdsmlr/gblog': [{ name: '1_c1.mp4', exists: true }, { name: '2_c2.mp4', exists: false }, { name: '3_c3.mp4', exists: true }, { name: '4_c4.mp4', exists: true }] };
+    const n1 = await BM.upgradeToGif([vidPost(1)]);
+    const n2 = await BM.upgradeToGif([vidPost(2)]); // you deleted that one: it stays deleted
+    const n3 = await BM.upgradeToGif([vidPost(3)]); // has sound / too long: stays a video
+    saveOk = false;
+    const n4 = await BM.upgradeToGif([vidPost(4)]); // the GIF failed to save: the mp4 must stay
+    const d = Object.fromEntries(window.disk['bdsmlr/gblog'].map((x) => [x.name, x.exists]));
+    eq('redo as GIF: converted + saved -> mp4 deleted; deleted earlier -> left alone; stays a video -> kept; GIF save failed -> mp4 kept', [n1, n2, n3, n4, saved, d], [1, 0, 0, 0, ['1_c1.gif', '4_c4.gif'], { '1_c1.mp4': false, '2_c2.mp4': false, '3_c3.mp4': true, '4_c4.mp4': true }]);
+    const before = converted;
+    await BM.upgradeToGif([vidPost(3)]);
+    eq('redo as GIF: a clip found to be a real video is not downloaded and checked again on every run', converted, before);
+    BD.gifify.convert = realConvert;
+    BD.saveFiles = realSave;
+    window.disk = {};
+  }
+  // ---- the record file in each folder ----
+  {
+    eq('record file: one id per line, comments and blank lines ignored', BD.parseLedger('# head\n111\n\n222 extra\r\n#333\n'), ['111', '222']);
+    window.disk = { 'bdsmlr/lblog': [{ name: '777_a.jpg', exists: false }, { name: '888_1of2_b.gif', exists: true }, { name: 'notes.txt', exists: true }] };
+    window.diskText = {};
+    const L = BD.makeLedgers((n) => (/^(\d{3,})_/.exec(n) || [])[1] || null);
+    const known = await L.load('bdsmlr/lblog', async () => ['555']);
+    eq('record file: without one, the ids in the folder\'s file names count (deleted files too) - plus BinDown\'s own memory', [...known.ids].sort(), ['555', '777', '888']);
+    await L.add('bdsmlr/lblog', '999');
+    await L.flush();
+    const text = window.diskText['bdsmlr/lblog/bindown-downloaded.txt'] || '';
+    eq('record file: written into the folder, listing every post downloaded there', BD.parseLedger(text).sort(), ['555', '777', '888', '999']);
+    window.disk = {};
+  }
+  // ---- a click must never leave the button stuck ----
+  {
+    // a file server that answers, sends a little, then stalls forever mid-file
+    const realF = window.fetch;
+    window.fetch = async (url, o) => {
+      if (!String(url).includes('stall.test')) return realF(url, o);
+      const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1000)); o && o.signal && o.signal.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError'))); } });
+      return new Response(body, { status: 200 });
+    };
+    const t0 = Date.now();
+    let stallErr = null;
+    try { await BD.fetchBlob('https://stall.test/a.mp4', { idleMs: 300, tries: 1 }); } catch (e) { stallErr = e; }
+    window.fetch = (url, o) => (String(url).includes('flow.test') ? Promise.resolve(new Response(new Blob([new Uint8Array(5000)]), { status: 200 })) : realF(url, o));
+    const okBlob = await BD.fetchBlob('https://flow.test/b.jpg', { idleMs: 300, tries: 1 });
+    window.fetch = realF;
+    eq('fetching a file: a server that stalls mid-file gives up (instead of hanging forever); a normal file still arrives whole', [!!stallErr, Date.now() - t0 < 5000, okBlob.blob.size], [true, true, 5000]);
+    // making the GIF takes too long: the post is saved as it is rather than leaving the button spinning
+    const realMC = BD.gifify.maybeConvert, realGS = BD.getSettings;
+    BD.gifify.maybeConvert = () => new Promise(() => {});
+    BD.getSettings = async () => ({ bdsmlrGifify: true });
+    const slowPost = { files: [{ name: 'v.mp4', url: 'https://x/v.mp4', gifCandidate: true }] };
+    const capped = await BM.withGifConversionCapped(slowPost, 200);
+    BD.gifify.maybeConvert = realMC;
+    BD.getSettings = realGS;
+    eq('a click: GIF making that runs too long is cut off, and the post is saved as it is', capped, slowPost);
+    // BinDown reloaded while the page stayed open: say so at once, instead of greying out and doing nothing
+    const realId = chrome.runtime.id;
+    delete chrome.runtime.id;
+    const dead = BD.alive();
+    chrome.runtime.id = realId;
+    eq('a page opened before BinDown was reloaded: detected, so a click explains to refresh instead of silently failing', [dead, BD.alive(), /refresh this page/.test(BD.RELOADED_MSG)], [false, true, true]);
+    // the background asleep / restarting: Chrome's "could not establish connection" -> one quiet retry, then plain words
+    const realSM = chrome.runtime.sendMessage;
+    let n = 0;
+    chrome.runtime.sendMessage = async (m) => { if (m && m.keys && m.keys[0] === '__probe' && n++ === 0) throw new Error('Could not establish connection. Receiving end does not exist.'); return realSM(m); };
+    const woke = await BD.send({ type: 'bd:mediaSeen', keys: ['__probe'] });
+    chrome.runtime.sendMessage = async () => { throw new Error('Could not establish connection. Receiving end does not exist.'); };
+    let lostMsg = '';
+    try { await BD.send({ type: 'bd:mediaSeen', keys: [] }); } catch (e) { lostMsg = e.message; }
+    chrome.runtime.sendMessage = realSM;
+    eq('background asleep: asked again once and it answers; if it never does, the message says what happened in plain words', [Array.isArray(woke), n, /stopped answering/.test(lostMsg)], [true, 2, true]);
+  }
+  // ---- bdsmlr: reblogs. Downloading blogA, then blogB (who reblogged the exact same picture), must not re-save it -
+  // the file lives at the same shared-CDN /uploads/... path either way, only the signed query string differs. ----
+  store.media.clear(); calls.length = 0;
+  const bmOriginal = mkBdsmlrPost('900000001', 'originalBlogger', [{ trueSrc: 'https://ocdn012.bdsmlr.com/uploads/photos/2026/10/777/bdsmlr-777-reblogtest.jpg?e=1&t=aaa', internal: 'img' }]);
+  const bmReblog = mkBdsmlrPost('900000002', 'reblogBlogger', [{ trueSrc: 'https://ocdn044.bdsmlr.com/uploads/photos/2026/10/777/bdsmlr-777-reblogtest.jpg?e=2&t=bbb', internal: 'img' }]);
+  const postOriginal = BM.postFromElement(bmOriginal, null);
+  const postReblog = BM.postFromElement(bmReblog, null);
+  // no .record here on purpose: that would add another unrelated 'bd:download' call to the same global `calls` log
+  // the unrelated fake-site bulk-runner test (above) scans in full, outside of any window this test controls.
+  const rbA = await BD.saveFiles(postOriginal, { dedupe: true });
+  const rbB = await BD.saveFiles(postReblog, { dedupe: true });
+  eq('bdsmlr: a reblog on a different blog of the same uploaded picture is skipped as a duplicate', [rbA.ok, rbB.duplicate === true && rbB.ok === 0], [1, true]);
+  [bmOriginal, bmReblog].forEach((h) => h.remove());
+  // ---- GIF encoder: build two tiny synthetic frames and check the result is a structurally valid animated GIF ----
+  function solidFrame(w, h, r, g, b) {
+    const d = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) { d[i * 4] = r; d[i * 4 + 1] = g; d[i * 4 + 2] = b; d[i * 4 + 3] = 255; }
+    return d;
+  }
+  const gifBlob = BD.gif.encode({ width: 4, height: 4, frames: [{ rgba: solidFrame(4, 4, 255, 0, 0), delayCs: 10 }, { rgba: solidFrame(4, 4, 0, 0, 255), delayCs: 10 }], loop: true });
+  const gifBytes = new Uint8Array(await gifBlob.arrayBuffer());
+  const gifHeader = String.fromCharCode(...gifBytes.subarray(0, 6));
+  let gceCount = 0;
+  for (let i = 0; i < gifBytes.length - 1; i++) if (gifBytes[i] === 0x21 && gifBytes[i + 1] === 0xf9) gceCount++;
+  eq('gif encoder: valid header, a graphic-control block per frame, ends with the trailer byte', [gifBlob.type, gifHeader, gceCount, gifBytes[gifBytes.length - 1]], ['image/gif', 'GIF89a', 2, 0x3b]);
+  const pal = BD.gif.medianCut([[255, 0, 0], [255, 0, 0], [0, 0, 255], [0, 0, 255]], 2);
+  eq('gif encoder: median-cut keeps two very different colours apart', [pal.length <= 2, pal.some((c) => c[0] > 200), pal.some((c) => c[2] > 200)], [true, true, true]);
+  // ---- gifify: silent/short-clip heuristic (checked a few ways, since no single one works in every browser) ----
+  eq('gifify: audio heuristic - mozHasAudio first, then audioTracks, then decoded-byte-count, else unknown', [
+    BD.gifify.hasAudio({ mozHasAudio: true }),
+    BD.gifify.hasAudio({ mozHasAudio: false, audioTracks: { length: 3 } }),
+    BD.gifify.hasAudio({ audioTracks: { length: 0 } }),
+    BD.gifify.hasAudio({ webkitAudioDecodedByteCount: 500 }),
+    BD.gifify.hasAudio({ webkitAudioDecodedByteCount: 0 }),
+    BD.gifify.hasAudio({}),
+  ], [true, false, false, true, false, null]);
+  // ---- bdsmlr wiring: only gifCandidate files go through conversion, and the setting can turn it off entirely ----
+  {
+    const realMaybeConvert = BD.gifify.maybeConvert;
+    const realGetSettings = BD.getSettings;
+    let calledWith = null;
+    BD.gifify.maybeConvert = async (f) => { calledWith = f; return { ...f, name: f.name.replace(/\.mp4$/, '.gif'), blob: new Blob(['x']) }; };
+    BD.getSettings = async () => ({ bdsmlrGifify: true });
+    const post1 = { files: [{ name: 'a.jpg', url: 'https://x/a.jpg', gifCandidate: false }, { name: 'b.mp4', url: 'https://x/b.mp4', gifCandidate: true }] };
+    const out1 = await BM.withGifConversion(post1);
+    eq('bdsmlr gifify: only the flagged (really-a-video) file is converted', [calledWith && calledWith.name, out1.files[0].name, out1.files[1].name, !!out1.files[1].blob], ['b.mp4', 'a.jpg', 'b.gif', true]);
+    calledWith = null;
+    BD.getSettings = async () => ({ bdsmlrGifify: false });
+    const out2 = await BM.withGifConversion(post1);
+    eq('bdsmlr gifify: the setting turns conversion off entirely', [calledWith, out2.files[1].name], [null, 'b.mp4']);
+    BD.gifify.maybeConvert = realMaybeConvert;
+    BD.getSettings = realGetSettings;
+  }
   // hover: a mouse event's composedPath() lists every element under the cursor, shadow boundaries included -
-  // detectTarget must walk it to find the picture AND which <post-feed-item> it belongs to.
+  // detectTarget must walk it to find the <media-renderer> AND which <post-feed-item> it belongs to.
   function fakeComposedPath(el) {
     const out = [];
     for (let n = el; n; n = n.parentElement || (n.getRootNode && n.getRootNode().host)) out.push(n);
     return out;
   }
-  const img1 = bm1.shadowRoot.querySelector('media-renderer').shadowRoot.querySelector('img');
+  const img1 = bm1.shadowRoot.querySelectorAll('media-renderer')[0];
+  // (as before its own button exists - the button sync runs on a timer and may already have given it one)
+  if (BM.tracked.has(img1)) { BM.tracked.get(img1).remove(); BM.tracked.delete(img1); }
   const det = BD.sites.bdsmlr.detectTarget(fakeComposedPath(img1));
-  eq('bdsmlr: hover finds the picture and its post, across 3 levels of shadow DOM', [det && det.el === img1, det && det.ref.el === bm1], [true, true]);
+  eq('bdsmlr: hover finds the <media-renderer> and its post, across shadow DOM', [det && det.el === img1, det && det.ref.el === bm1], [true, true]);
   const detPost = det && BM.postFromElement(det.ref.el, null);
-  eq('bdsmlr: resolves to the same post the bulk scan found', detPost && detPost.id, '878262610');
-  [bm1, bm2, bm3].forEach((h) => h.remove());
+  eq('bdsmlr: resolves to the same post the bulk scan found (the GIF, not the mp4)', detPost && detPost.files.map((f) => f.name), ['878262610_1of2_a.gif', '878262610_2of2_b.gif']);
+  // every post also gets its own persistent button (not just the cursor-following one), positioned over its picture
+  // (the test page has plenty of other fixtures above by now, so scroll these into view first, same as a real tab)
+  bm1.scrollIntoView();
+  BM.syncButtons();
+  const img2 = bm1.shadowRoot.querySelectorAll('media-renderer')[1];
+  const img3 = bm2.shadowRoot.querySelector('media-renderer');
+  const img4 = bm4.shadowRoot.querySelector('media-renderer');
+  const img5 = bm5.shadowRoot.querySelector('media-renderer');
+  eq('bdsmlr: a button is tracked for every loaded picture, including an activity-grid one (not the unloaded post)', BM.tracked.size, 5);
+  // scroll back into view and re-sync right before measuring: the eq() above just grew #out (above bm1 in the
+  // page), and Chrome's scroll anchoring can nudge scrollY to compensate, drifting bm1 out of the viewport entirely -
+  // comparing a position syncButtons computed earlier against a rect read now would then flakily disagree on
+  // nothing BinDown did wrong. Put it back in view and read both from the very same moment instead.
+  bm1.scrollIntoView();
+  BM.syncButtons();
+  const btn1 = BM.tracked.get(img1);
+  const brect1 = img1.getBoundingClientRect();
+  eq('bdsmlr: the button sits right over its own picture', [btn1.style.display, Math.abs(parseFloat(btn1.style.top) - (brect1.top + 8)) < 1, Math.abs(parseFloat(btn1.style.left) - (brect1.right - 34 - 8)) < 1], ['flex', true, true]);
+  eq('bdsmlr: each picture in a carousel gets its own button, not sharing one', btn1 === BM.tracked.get(img2), false);
+  eq('bdsmlr: once a picture has its own button, hovering it does not bring up the floating one as well (no second button on top)', BD.sites.bdsmlr.detectTarget(fakeComposedPath(img1)), null);
+  bm1.remove(); // scrolled out of a virtualized feed -> its buttons should disappear, not linger
+  BM.syncButtons();
+  eq('bdsmlr: removing a post drops its buttons', [BM.tracked.has(img1), BM.tracked.has(img2), BM.tracked.has(img3), BM.tracked.has(img4), BM.tracked.has(img5)], [false, false, true, true, true]);
+  [bm2, bm3, bm4, bm5].forEach((h) => h.remove());
   eq('Reddit post titles',[RD.filesFromData({ id: 'q', subreddit: 's', title: 'Hello', url: 'https://i.redd.it/q.jpg' }).title, RD.filesFromData({ id: 'q', subreddit: 's', url: 'https://i.redd.it/q.jpg' }).title], ['Hello', 'r/s post q']);
-})().catch((e) => { results.push(false); document.getElementById('out').insertAdjacentHTML('beforeend', '<div class="bad">FAIL new-features block threw: ' + e.stack + '</div>'); });
+  // ---- the one floating hover/download button every site but bdsmlr shares: it is repositioned onto whichever post
+  // the mouse is over, so a download that is still running when the mouse moves to a DIFFERENT post must not paint
+  // its spinner or result onto that other post's button - each post's own status has to stay its own. ----
+  {
+    const mk = (tag, left) => { const el = document.createElement('div'); el.dataset.fakePost = tag; el.style.cssText = `position:fixed;top:-30px;left:${left}px;width:200px;height:200px;`; document.body.append(el); return el; };
+    const postA = mk('A', 10), postB = mk('B', 300), postC = mk('C', 600);
+    let resolveA, resolveC;
+    const pendingA = new Promise((r) => (resolveA = r));
+    const pendingC = new Promise((r) => (resolveC = r));
+    const resolveMap = new Map([
+      [postA, () => pendingA.then(() => ({ files: [{ url: 'https://i/hoverA.jpg', name: 'hoverA.jpg' }] }))],
+      [postB, () => Promise.resolve({ files: [{ url: 'https://i/hoverB.jpg', name: 'hoverB.jpg' }] })],
+      [postC, () => pendingC.then(() => ({ files: [{ url: 'https://i/hoverC.jpg', name: 'hoverC.jpg' }] }))],
+    ]);
+    BD.register({ platform: 'hovertest', label: 'HoverTest', fab: { right: '1px', top: '1px' },
+      detectTarget(path) { const el = path.find((x) => x && x.dataset && x.dataset.fakePost); return el ? { el, ref: { el } } : null; },
+      resolve: async (ref) => resolveMap.get(ref.el)(),
+      context() { return {}; } });
+    const fireOver = (el) => el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+    const root = document.querySelector('#bindown-root').shadowRoot;
+    const hb = root.querySelector('.hb');
+    const isBusy = () => !!hb.querySelector('.spin');
+    const isOk = () => hb.classList.contains('ok');
+    const isErr = () => hb.classList.contains('err');
+    const isIdle = () => !isBusy() && !isOk() && !isErr();
+
+    fireOver(postA);
+    eq('hover button: idle on a post with nothing in progress', isIdle(), true);
+    hb.click(); // starts downloading A; its own resolve() is deliberately held back below
+    await new Promise((r) => setTimeout(r, 0));
+    eq('hover button: busy while downloading the post the mouse is actually over', isBusy(), true);
+    fireOver(postB); // move to a different, unrelated post while A's download is still in flight
+    eq('hover button: a different post is not shown busy just because another one is downloading', isBusy(), false);
+    resolveA(); // let A finish now, while the mouse is over B, not A
+    await new Promise((r) => setTimeout(r, 20));
+    eq('hover button: A finishing does not paint its result onto B, which the mouse is actually over', [isOk(), isErr(), isIdle()], [false, false, true]);
+    fireOver(postA); // move back to A
+    eq('hover button: moving back to A shows ITS OWN result, not whatever B was showing', isOk(), true);
+
+    // a rapid repeated click on the same still-in-flight post must only ever start one save, not one per click
+    const origSend = chrome.runtime.sendMessage;
+    const cCalls = [];
+    chrome.runtime.sendMessage = (m) => { if (m && m.type === 'bd:download' && (m.files || []).some((f) => f.name === 'hoverC.jpg')) cCalls.push(m); return origSend(m); };
+    fireOver(postC);
+    hb.click(); hb.click(); hb.click();
+    resolveC();
+    await new Promise((r) => setTimeout(r, 20));
+    chrome.runtime.sendMessage = origSend;
+    eq('hover button: repeated clicks on the same in-flight post start only one save', cCalls.length, 1);
+    [postA, postB, postC].forEach((el) => el.remove());
+  }
+
+  // ---- bdsmlr per-picture buttons vs. a sticky header: a picture scrolled partly up under bdsmlr's header must not
+  // get its button pinned at the top of the screen on top of the header (where they used to pile up while scrolling) ----
+  {
+    const header = document.createElement('div');
+    header.style.cssText = 'position:fixed;top:0;left:0;right:0;height:60px;background:#fff;z-index:1000;';
+    document.body.append(header);
+    const under = mkBdsmlrPost('900000777', 'stickytest', [{ trueSrc: 'https://ocdn.bdsmlr.com/st.jpg?e=1', internal: 'img' }]);
+    under.style.cssText = 'position:fixed;top:-60px;left:10px;z-index:1;';
+    const mrU = under.shadowRoot.querySelector('media-renderer');
+    BM.syncButtons();
+    const rU = mrU.getBoundingClientRect(), bU = BM.tracked.get(mrU);
+    eq('bdsmlr buttons: a picture partly under the sticky header gets its button below the header, inside the picture', [bU.style.display, parseFloat(bU.style.top) >= 60, parseFloat(bU.style.top) + 34 <= rU.bottom], ['flex', true, true]);
+    under.style.top = (60 - mrU.getBoundingClientRect().height - 2 + (under.getBoundingClientRect().top - mrU.getBoundingClientRect().top)) + 'px'; // picture almost entirely under the header
+    BM.syncButtons();
+    eq('bdsmlr buttons: a picture with too little of it showing has no button at all, rather than one on the header', bU.style.display, 'none');
+    under.remove();
+    header.remove();
+    BM.syncButtons();
+  }
+
+  // ---- reloading the extension with the page still open: the new copy owns the page, the old copy's things go ----
+  {
+    const old = document.createElement('div');
+    old.id = 'bindown-bdsmlr-overlay';
+    old.dataset.instance = 'an-older-copy';
+    old.innerHTML = '<button>old</button>';
+    document.body.append(old);
+    const oldRoot = document.createElement('div');
+    oldRoot.id = 'bindown-root';
+    oldRoot.dataset.instance = 'an-older-copy';
+    document.body.append(oldRoot);
+    await new Promise((r) => setTimeout(r, 0));
+    eq('another copy: buttons an older copy of BinDown (re)adds to the page are removed straight away', [old.isConnected, oldRoot.isConnected, !!document.querySelector('#bindown-root[data-instance="' + BD.instance + '"]')], [false, false, true]);
+
+    // and the other way round: this copy, once a newer one has taken over, takes its own buttons down
+    const keep = mkBdsmlrPost('900000888', 'replaced', [{ trueSrc: 'https://ocdn.bdsmlr.com/rp.jpg?e=1', internal: 'img' }]);
+    keep.scrollIntoView();
+    BM.syncButtons();
+    const hadButtons = BM.tracked.size > 0;
+    document.documentElement.dataset.bindown = 'a-newer-copy';
+    BM.syncButtons();
+    await new Promise((r) => setTimeout(r, 1100)); // core's own once-a-second check
+    eq('another copy: once replaced, this copy removes its own per-picture buttons and its floating button/panel', [hadButtons, BM.tracked.size, !!document.getElementById('bindown-bdsmlr-overlay'), !!document.querySelector('#bindown-root[data-instance="' + BD.instance + '"]')], [true, 0, false, false]);
+    keep.remove();
+  }
+  window.__newFeaturesDone = true;
+})().catch((e) => { results.push(false); window.__newFeaturesDone = true; document.getElementById('out').insertAdjacentHTML('beforeend', '<div class="bad">FAIL new-features block threw: ' + e.stack + '</div>'); });
 </script></body></html>

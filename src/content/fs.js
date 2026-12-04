@@ -23,6 +23,17 @@
     for (const part of String(path || 'misc').split('/')) d = await d.getDirectoryHandle(U.clean(part), { create: true });
     return d;
   }
+  async function findDir(path) {
+    if (!root) return null;
+    let d = root;
+    try {
+      for (const part of String(path || 'misc').split('/')) d = await d.getDirectoryHandle(U.clean(part));
+      return d;
+    } catch (e) {
+      if (e && (e.name === 'NotFoundError' || e.name === 'TypeMismatchError')) return null;
+      throw e;
+    }
+  }
   async function uniqueName(dir, name) {
     const dot = name.lastIndexOf('.');
     const stem = dot > 0 ? name.slice(0, dot) : name;
@@ -97,6 +108,41 @@
     },
     forget() {
       root = null;
+    },
+
+    // ---- reading back what is already in a folder (never creates the folder just to look) ----
+    // -> [{ name, exists: true }] of the files directly inside root/<folder>, [] if there is no such folder
+    async names(folder) {
+      const d = await findDir(folder);
+      const out = [];
+      if (d) for await (const [name, h] of d.entries()) if (h.kind === 'file') out.push({ name, exists: true });
+      return out;
+    },
+    async readText(folder, name) {
+      const d = await findDir(folder);
+      if (!d) return null;
+      try {
+        return await (await (await d.getFileHandle(name)).getFile()).text();
+      } catch (e) {
+        if (e && e.name === 'NotFoundError') return null;
+        throw e;
+      }
+    },
+    async writeText(folder, name, text) {
+      const w = await (await (await dirFor(folder)).getFileHandle(name, { create: true })).createWritable();
+      await w.write(new Blob([text], { type: 'text/plain' }));
+      await w.close();
+      return { ok: true };
+    },
+    async remove(folder, name) {
+      const d = await findDir(folder);
+      if (!d) return { removed: 0 };
+      try {
+        await d.removeEntry(name);
+        return { removed: 1 };
+      } catch (e) {
+        return { removed: 0 };
+      }
     },
 
     // Same result shape as the background 'bd:download': { ok, failed, errors, dir }.

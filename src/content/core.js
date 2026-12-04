@@ -9,6 +9,35 @@
   const api = g.browser && g.browser.runtime ? g.browser : g.chrome;
   BD.api = api;
 
+  /* One id per copy of BinDown running in this tab. Reloading or updating the extension while a page stays open starts
+   * a second copy next to the old one - which doesn't stop: its buttons stay on screen (frozen in Firefox, still
+   * running in Chrome, where it even keeps putting them back). The newest copy owns the page: everything BinDown
+   * adds is tagged with the copy that made it, anything from another copy is removed the moment it appears, and an
+   * older copy that notices it has been replaced takes its own things down and goes quiet. */
+  BD.instance = Math.random().toString(36).slice(2);
+  BD.isCurrent = () => document.documentElement.dataset.bindown === BD.instance;
+  let pageClaimed = false;
+  function claimPage() {
+    if (pageClaimed) return;
+    pageClaimed = true;
+    document.documentElement.dataset.bindown = BD.instance;
+    const sweep = (nodes) => {
+      for (const n of nodes) if (n.nodeType === 1 && /^bindown-/.test(n.id) && n.dataset.instance !== BD.instance) n.remove();
+    };
+    sweep(document.querySelectorAll('[id^="bindown-"]'));
+    // BinDown only ever adds its things directly to <body> (or <html> before there is one): watching just those two
+    // stays cheap even on pages that rebuild themselves constantly
+    const mo = new MutationObserver((muts) => {
+      if (!BD.isCurrent()) return mo.disconnect();
+      for (const m of muts) sweep(m.addedNodes);
+    });
+    mo.observe(document.documentElement, { childList: true });
+    const watchBody = () => document.body && mo.observe(document.body, { childList: true });
+    if (document.body) watchBody();
+    else document.addEventListener('DOMContentLoaded', watchBody);
+  }
+  BD.claimPage = claimPage;
+
   /* ---------------------------------------------------------------- utils */
   // Rejects instead of hanging forever if the background script never answers.
   function withTimeout(p, ms, what) {
@@ -20,19 +49,48 @@
       );
     });
   }
-  function send(msg) {
+  // The browser's own wording when this page can't reach BinDown's background - turned into something actionable.
+  const LOST_LINK = /could not establish connection|receiving end does not exist|message port closed|message channel closed|extension context invalidated/i;
+  function sendOnce(msg) {
+    const long = msg.type === 'bd:download' || msg.type === 'bd:sleep';
+    const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
+    return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
+      if (r && r.error) throw new Error(r.error);
+      return r;
+    });
+  }
+  async function send(msg) {
+    if (!BD.alive()) throw new Error(BD.RELOADED_MSG);
     try {
-      const long = msg.type === 'bd:download' || msg.type === 'bd:sleep';
-      const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
-      return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
-        if (r && r.error) throw new Error(r.error);
-        return r;
-      });
+      return await sendOnce(msg);
     } catch (e) {
-      return Promise.reject(new Error('BinDown was reloaded - refresh this page.'));
+      const text = String((e && e.message) || e);
+      if (!LOST_LINK.test(text)) throw e;
+      if (!BD.alive()) throw new Error(BD.RELOADED_MSG);
+      // the background was asleep / restarting: give it a moment and ask once more (nothing was started yet if it
+      // never answered - but a download that lost its answer mid-way may already be saved, so don't repeat those)
+      if (msg.type !== 'bd:download' || /could not establish|receiving end/i.test(text)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          return await sendOnce(msg);
+        } catch (e2) {
+          if (!LOST_LINK.test(String((e2 && e2.message) || e2))) throw e2;
+        }
+      }
+      throw new Error("BinDown's background stopped answering (Chrome restarted it, or the extension was reloaded). The file may still have been saved - check your downloads. If this keeps happening, refresh this page.");
     }
   }
   BD.send = send;
+  // false once the extension was reloaded/updated while this page stayed open: this copy can no longer save anything
+  // (and the browser doesn't put the new copy into pages that were already open)
+  BD.alive = () => {
+    try {
+      return !!(api.runtime && api.runtime.id);
+    } catch (e) {
+      return false;
+    }
+  };
+  BD.RELOADED_MSG = 'BinDown was updated or reloaded since this page opened - refresh this page (F5) to download from it.';
   BD.step = (t) => {
     if (BD.job) BD.job.step = t;
     render();
@@ -91,6 +149,9 @@
         return m ? 'x:vid:' + m[1] : null;
       }
       if (h.endsWith('pinimg.com')) return (m = p.match(/\/([0-9a-f]{20,})\.[A-Za-z0-9]+$/i)) ? 'pin:' + m[1].toLowerCase() : null;
+      // bdsmlr: a reblog shows the SAME uploaded file (served from its shared CDN, not the blog's own subdomain) under the
+      // same /uploads/... path regardless of which blog's page it's viewed on - so this is what makes reblogs dedupe.
+      if (h.endsWith('.bdsmlr.com') && /^\/uploads\//i.test(p)) return 'bdsmlr:' + p.toLowerCase();
       return null;
     },
     unescapeJson(s) {
@@ -113,6 +174,7 @@
     redgifsQuality: 'hd', // quality the Download button saves: 'hd' | 'sd' (the preview button lets you choose each time)
     dedupeMedia: true, // bulk jobs: save the same picture/video only once even when several posts (reposts, retweets) contain it
     dedupeSimilar: true, // bulk jobs: skip look-alike pictures (same photo re-compressed/resized); a better copy is still saved
+    bdsmlrGifify: true, // bdsmlr: re-encode a short, silent "GIF" that bdsmlr saved as an .mp4 back into a real .gif
     useProxy: true, // fallback only: used when a RedGIFs / public X address can't be reached directly
     proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
   };
@@ -157,18 +219,55 @@
   // Fetch a file as a Blob. Direct first; with proxy:true and the setting on, falls back to the configured free proxies.
   BD.fetchBlob = async function (url, opts) {
     const proxy = opts && opts.proxy;
-    const timed = (u, ms) => {
+    // The time limit covers the WHOLE download, not just the server's first answer: a file server that answers and
+    // then stalls mid-file would otherwise hang this forever. `ms` is for the answer; after that, any 30 seconds
+    // without a single new byte gives up (a big file that keeps arriving is fine, however long it takes).
+    const timed = async (u, ms) => {
       const c = new AbortController();
-      const t = setTimeout(() => c.abort(), ms);
-      return fetch(u, { credentials: 'omit', signal: c.signal }).finally(() => clearTimeout(t));
+      let t = setTimeout(() => c.abort(), ms);
+      try {
+        const r = await fetch(u, { credentials: 'omit', signal: c.signal });
+        if (!r.ok || !r.body) {
+          clearTimeout(t);
+          return { ok: r.ok, status: r.status, blob: async () => r.blob() };
+        }
+        const reader = r.body.getReader();
+        const parts = [];
+        const idle = () => {
+          clearTimeout(t);
+          t = setTimeout(() => c.abort(), (opts && opts.idleMs) || 30000);
+        };
+        idle();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          parts.push(value);
+          idle();
+        }
+        clearTimeout(t);
+        const blob = new Blob(parts, { type: r.headers.get('content-type') || '' });
+        return { ok: true, status: r.status, blob: async () => blob };
+      } catch (e) {
+        clearTimeout(t);
+        throw e;
+      }
     };
     let err;
-    try {
-      const r = await timed(url, 12000);
-      if (r.ok) return { blob: await r.blob(), via: null };
-      err = new Error('HTTP ' + r.status);
-    } catch (e) {
-      err = e && e.name === 'AbortError' ? new Error('no answer within 12 seconds (blocked or geo-restricted?)') : e;
+    // A connection reset or stall is usually transient - retry the direct address a few times, waiting longer and
+    // allowing a longer timeout each time, before giving up on it (or falling back to a proxy).
+    const tries = (opts && opts.tries) || 3;
+    for (let a = 1; a <= tries; a++) {
+      const ms = 12000 + (a - 1) * 8000; // 12s, 20s, 28s
+      try {
+        const r = await timed(url, ms);
+        if (r.ok) return { blob: await r.blob(), via: null };
+        err = new Error('HTTP ' + r.status);
+        break; // a real HTTP error status isn't a network hiccup - don't retry it the same way
+      } catch (e) {
+        err = e && e.name === 'AbortError' ? new Error(`no answer within ${ms / 1000} seconds (blocked or geo-restricted?)`) : e;
+        if (a < tries && (e instanceof TypeError || (e && e.name === 'AbortError'))) await U.sleep(2500 * a);
+        else break;
+      }
     }
     const s = await BD.getSettings();
     if (!proxy || !s.useProxy || !s.proxies.length) throw err;
@@ -208,6 +307,14 @@
     "Chrome asked where to save a file, so BinDown stopped. For hands-free downloading, turn off 'Ask where to save each file before downloading' in chrome://settings/downloads (Firefox: Settings > Files and Applications > uncheck 'Always ask you where to save files'). Then run Download all again - it resumes where it stopped.";
   BD.SAVE_DIALOG_MSG = SAVE_DIALOG_MSG;
 
+  const blobToDataUrl = (blob) =>
+    new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(r.result);
+      r.onerror = () => reject(r.error || new Error('could not read the file made in the page'));
+      r.readAsDataURL(blob);
+    });
+  BD.blobToDataUrl = blobToDataUrl;
   // Files of a post may carry a Blob (WhatsApp statuses, RedGIFs loaded through a proxy).
   const saveFilesRaw = async (post) => {
     // Folder mode (Chrome): write straight into the folder you picked - silent, no Save dialogs.
@@ -218,13 +325,17 @@
         if (!e.fallback) throw e; // otherwise fall through to the Downloads folder for this post
       }
     }
-    const made = [];
-    const files = post.files.map((f) => {
-      if (!f.blob) return f;
-      const url = URL.createObjectURL(f.blob);
-      made.push(url);
-      return { url, name: f.name, optional: f.optional, key: f.key };
-    });
+    // A Blob goes to the background AS A BLOB (sendMessage can carry one). It must NOT be turned into a blob: URL here:
+    // such a URL only resolves inside the page that created it, and chrome.downloads.download() runs in the
+    // background - handed a content-script blob: URL, Chrome refuses it with "Access denied". The background turns
+    // it into its own blob: URL right before downloading, in its own context, where the download API can read it.
+    // (Chrome's messaging can't carry a Blob at all - it arrives as an empty {} - so there it goes as a data: URL.)
+    // told apart by the extension's own address: newer Chrome / Edge also have a `browser` object
+    let asData = true;
+    try {
+      asData = !api.runtime.getURL('').startsWith('moz-extension:');
+    } catch (e) {}
+    const files = await Promise.all(post.files.map(async (f) => (f.blob ? (asData ? { dataUrl: await blobToDataUrl(f.blob), name: f.name, optional: f.optional, key: f.key } : { blob: f.blob, name: f.name, optional: f.optional, key: f.key }) : f)));
     const t = setTimeout(() => BD.setNote(SAVE_HINT), 8000);
     try {
       const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post) });
@@ -245,7 +356,6 @@
     } finally {
       clearTimeout(t);
       if (BD.job && BD.job.note === SAVE_HINT) BD.setNote('');
-      setTimeout(() => made.forEach((u) => URL.revokeObjectURL(u)), 60000);
     }
   };
 
@@ -289,6 +399,106 @@
     res.skippedFiles = skipped;
     return res;
   };
+
+  /* ---- what's already on disk in a download folder, either way BinDown saves ----
+   * Folder mode reads the folder itself. Downloads mode can't see the disk, only the browser's download history
+   * (which still lists files deleted since - for "already downloaded", that's exactly right). */
+  const viaFolder = async () => !!(BD.fs && (await BD.fs.active()));
+  BD.saved = {
+    // -> Map(lower-case name -> { name, exists })
+    async names(folder) {
+      const list = (await viaFolder()) ? await BD.fs.names(folder) : (await send({ type: 'bd:savedNames', folder })) || [];
+      const m = new Map();
+      for (const x of Array.isArray(list) ? list : []) {
+        const k = String(x.name).toLowerCase();
+        if (!m.has(k) || x.exists) m.set(k, x); // a later re-download of a deleted file: it exists
+      }
+      return m;
+    },
+    async remove(folder, name) {
+      return (await viaFolder()) ? BD.fs.remove(folder, name) : send({ type: 'bd:removeSaved', folder, name });
+    },
+    // null in Downloads mode: an extension can't read a file back from the Downloads folder
+    async readText(folder, name) {
+      return (await viaFolder()) ? BD.fs.readText(folder, name) : null;
+    },
+    async writeText(folder, name, text) {
+      return (await viaFolder()) ? BD.fs.writeText(folder, name, text) : send({ type: 'bd:writeText', folder, name, text });
+    },
+  };
+
+  /* ---- the record kept inside each download folder: which posts were downloaded into it ----
+   * A plain text file, one post id per line, so deleting a post's files from the folder never brings them back on the
+   * next run - and it survives BinDown being reinstalled. Without the file, the ids in the folder's file names count.
+   * (Downloads mode can write the file but never read it back; there the ids come from BinDown's own memory and the
+   * download history instead.) */
+  const LEDGER = 'bindown-downloaded.txt';
+  const LEDGER_HEAD = '# BinDown: posts downloaded into this folder, one id per line. Posts listed here are never downloaded again,\n# even if you delete their files. Remove a line to allow that post again.\n';
+  BD.LEDGER = LEDGER;
+  BD.parseLedger = (text) =>
+    String(text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((l) => l.split(/\s/)[0]);
+  function makeLedgers(idFromName) {
+    const book = new Map(); // folder (lower case) -> { folder, ids: Set, dirty, loading }
+    let flushT = 0;
+    const load = (folder, extraIds) => {
+      const k = String(folder).toLowerCase();
+      if (!book.has(k)) {
+        const entry = { folder, ids: new Set(), dirty: false, names: null };
+        entry.loading = (async () => {
+          try {
+            const text = await BD.saved.readText(folder, LEDGER);
+            BD.parseLedger(text).forEach((id) => entry.ids.add(id));
+          } catch (e) {}
+          try {
+            entry.names = await BD.saved.names(folder);
+            for (const x of entry.names.values()) {
+              const id = idFromName(x.name);
+              if (id) entry.ids.add(id);
+            }
+          } catch (e) {
+            entry.names = new Map();
+          }
+          for (const id of (extraIds && (await extraIds())) || []) entry.ids.add(String(id));
+        })();
+        book.set(k, entry);
+      }
+      const e = book.get(k);
+      return e.loading.then(() => e);
+    };
+    const flush = async () => {
+      clearTimeout(flushT);
+      flushT = 0;
+      for (const e of book.values()) {
+        if (!e.dirty) continue;
+        e.dirty = false;
+        try {
+          await BD.saved.writeText(e.folder, LEDGER, LEDGER_HEAD + [...e.ids].join('\n') + '\n');
+        } catch (err) {
+          e.dirty = true;
+        }
+      }
+    };
+    return {
+      load,
+      async has(folder, id, extraIds) {
+        return (await load(folder, extraIds)).ids.has(String(id));
+      },
+      async add(folder, id, slow) {
+        const e = await load(folder);
+        if (e.ids.has(String(id))) return;
+        e.ids.add(String(id));
+        e.dirty = true;
+        // written at most every few seconds (Downloads mode: once a minute - each write there is a download)
+        if (!flushT) flushT = setTimeout(flush, slow ? 60000 : 2500);
+      },
+      flush,
+    };
+  }
+  BD.makeLedgers = makeLedgers;
 
   // Posts with several qualities (RedGIFs): pick one without asking.
   const variantFile = (post, v) => ({ url: v.url, name: v.name, key: post.platform === 'redgifs' ? `redgifs:${post.id}:${v.key}` : undefined });
@@ -367,6 +577,7 @@
 
   async function runBulk(bulk, values) {
     if (BD.job && (BD.job.status === 'running' || BD.job.status === 'starting')) return;
+    let ledgers = null;
     const job = (BD.job = {
       title: bulk.label,
       status: 'starting',
@@ -375,7 +586,7 @@
       note: '',
       folder: '',
       known: 0,
-      stats: { total: null, seen: 0, done: 0, skipped: 0, failed: 0, files: 0, dupes: 0 },
+      stats: { total: null, seen: 0, done: 0, skipped: 0, failed: 0, files: 0, dupes: 0, gifs: 0 },
       errors: [],
     });
     job.gate = async () => {
@@ -398,8 +609,22 @@
       job.folder = plan.folder || '';
       job.status = 'running';
       BD.step('checking what is already downloaded');
-      const doneSet = new Set((await send({ type: 'bd:getDone', platform: plan.platform, owner: U.key(plan.owner) })) || []);
-      job.known = doneSet.size;
+      const recPlatform = plan.recordPlatform || plan.platform;
+      const doneSet = new Set((await send({ type: 'bd:getDone', platform: recPlatform, owner: U.key(plan.owner) })) || []);
+      // other owners' "already downloaded" lists (a repost counts as done if its original post was downloaded)
+      const doneOf = new Map([[U.key(plan.owner), Promise.resolve(doneSet)]]);
+      const doneFor = (owner) => {
+        const k = U.key(owner);
+        if (!doneOf.has(k)) doneOf.set(k, send({ type: 'bd:getDone', platform: recPlatform, owner: k }).then((a) => new Set(a || []), () => new Set()));
+        return doneOf.get(k);
+      };
+      const slowLedger = !(await viaFolder());
+      ledgers = plan.ledger ? makeLedgers(plan.ledger.idFromName) : null;
+      if (ledgers) {
+        BD.step('reading the download folder');
+        await ledgers.load(plan.folder, async () => [...doneSet]);
+      }
+      job.known = ledgers ? (await ledgers.load(plan.folder)).ids.size : doneSet.size;
       BD.step('loading settings');
       const it = plan.iterate(job);
       const settings = await BD.getSettings();
@@ -407,10 +632,28 @@
       const dedupe = settings.dedupeMedia !== false;
       BD.step('collecting posts');
 
+      const isDone = async (e) => {
+        const id = String(e.id);
+        if (doneSet.has(id)) return true;
+        if (ledgers && (await ledgers.has(plan.folder, id))) return true;
+        const a = e.also; // { owner, id, folder }: the original of a repost
+        if (!a) return false;
+        if ((await doneFor(a.owner)).has(String(a.id))) return true;
+        return !!(ledgers && a.folder && (await ledgers.has(a.folder, a.id, async () => [...(await doneFor(a.owner))])));
+      };
       const handle = async (e) => {
-        if (doneSet.has(String(e.id))) {
+        if (await isDone(e)) {
           job.stats.skipped++;
           job.stats.seen++;
+          // downloaded before - but maybe as an .mp4 that should now be a GIF: redo just that file, then drop the mp4
+          if (e.upgrade && settings.bdsmlrGifify !== false) {
+            try {
+              job.stats.gifs = (job.stats.gifs || 0) + ((await e.upgrade()) || 0);
+            } catch (err) {
+              if (err === CANCEL) throw err;
+              job.errors.push(`${e.id}: could not redo as a GIF - ${err.message || err}`);
+            }
+          }
           return;
         }
         try {
@@ -437,6 +680,11 @@
           } else {
             job.stats.done++;
             doneSet.add(String(e.id));
+            if (e.also) {
+              (await doneFor(e.also.owner)).add(String(e.also.id));
+              await send({ type: 'bd:markDone', record: { platform: recPlatform, owner: U.key(e.also.owner), id: String(e.also.id) } }).catch(() => {});
+            }
+            if (ledgers && post.folder) await ledgers.add(post.folder, post.id, slowLedger);
           }
         } catch (err) {
           if (err === CANCEL) throw err;
@@ -467,6 +715,7 @@
         job.fatal = err.message || String(err);
       }
     }
+    if (ledgers) await ledgers.flush().catch(() => {});
     job.note = '';
     render();
   }
@@ -494,6 +743,10 @@
 .hd{display:flex;align-items:center;gap:8px;margin-bottom:10px}
 .hd b{font-size:15px}.hd .site{color:#9ca3af;flex:1}
 .x{background:none;border:0;color:#9ca3af;font-size:18px;cursor:pointer;padding:0 4px}
+.rng{display:flex;gap:8px;margin-bottom:8px}.rng label{flex:1;color:#9ca3af;font-size:11.5px}
+.rec{position:fixed;left:18px;top:18px;z-index:2147483647;background:#111827;color:#f9fafb;padding:10px 14px;border-radius:12px;font-size:13px;border-left:4px solid #dc2626;display:flex;gap:12px;align-items:center}
+.rec .act{margin:0;width:auto}
+.act:disabled{opacity:.55;cursor:default}
 .act{display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;border-radius:10px;border:1px solid #374151;background:#1f2937;color:#f9fafb;cursor:pointer;font-size:13px}
 .act:hover{background:#273244}.act.primary{background:#0f766e;border-color:#14b8a6}.act.primary:hover{background:#0d9488}
 .act small{display:block;color:#a7b0bd;margin-top:2px;font-size:11.5px}
@@ -546,10 +799,17 @@ textarea.fld{min-height:52px;resize:vertical}
   let hideT = 0;
   let panelOpen = false;
   BD.formValues = {};
+  // Every site but bdsmlr has ONE floating button, repositioned to sit over whichever post you're hovering - it's
+  // not a separate button per post. A download/preview is async, so by the time one finishes, the mouse may well be
+  // over a DIFFERENT post, and that different post's button must not suddenly show the first one's spinner or
+  // result. This tracks each post's own last known status so the button only ever displays the status of the post
+  // it is CURRENTLY sitting over, never a stale result bleeding over from whatever post started it.
+  const opState = new Map(); // target element -> 'busy' | 'ok' | 'err'
 
   function buildUI() {
     const host = document.createElement('div');
     host.id = 'bindown-root';
+    host.dataset.instance = BD.instance;
     const root = host.attachShadow({ mode: 'open' });
     try {
       const sheet = new CSSStyleSheet();
@@ -568,6 +828,7 @@ textarea.fld{min-height:52px;resize:vertical}
     const panel = h('div', { class: 'panel' });
     const toast = h('div', { class: 'toast' });
     root.append(hb, pb, fab, panel, toast);
+    if (site && site.noFab) fab.style.display = 'none';
     (document.body || document.documentElement).append(host);
     ui = { host, root, hb, pb, fab, panel, toast };
 
@@ -624,17 +885,40 @@ textarea.fld{min-height:52px;resize:vertical}
     fab.addEventListener('click', () => {
       if (!suppressClick) openPanel(!panelOpen);
     });
-    document.addEventListener('mouseover', onOver, true);
-    document.addEventListener('mouseout', () => scheduleHide(), true);
-    addEventListener('scroll', place, true);
-    addEventListener('resize', () => {
+    const onOut = () => scheduleHide();
+    const onResize = () => {
       place();
       clampFab();
       positionPanel();
-    });
+    };
+    document.addEventListener('mouseover', onOver, true);
+    document.addEventListener('mouseout', onOut, true);
+    // sites that watch movement too: media can appear (or finish loading) under an already-inside pointer
+    let moved = 0;
+    const onMove = (e) => {
+      if (Date.now() - moved < 120) return;
+      moved = Date.now();
+      onOver(e);
+    };
+    if (site && site.trackMove) window.addEventListener('mousemove', onMove, true);
+    addEventListener('scroll', place, true);
+    addEventListener('resize', onResize);
     let lastHref = location.href;
     updateFab();
-    setInterval(() => {
+    const tick = setInterval(() => {
+      if (!BD.isCurrent()) {
+        // a newer copy of BinDown has taken over this tab (see claimPage): take everything of ours down and go quiet
+        clearInterval(tick);
+        clearTimeout(hideT);
+        document.removeEventListener('mouseover', onOver, true);
+        document.removeEventListener('mouseout', onOut, true);
+        window.removeEventListener('mousemove', onMove, true);
+        removeEventListener('scroll', place, true);
+        removeEventListener('resize', onResize);
+        host.remove();
+        ui = null;
+        return;
+      }
       if (location.href !== lastHref) {
         lastHref = location.href;
         hideBtn();
@@ -699,7 +983,8 @@ textarea.fld{min-height:52px;resize:vertical}
     } catch (e) {}
     const job = BD.job;
     const running = job && (job.status === 'running' || job.status === 'starting');
-    const label = running ? 'Downloading...' : bulksOf(ctx).length ? 'Download all' : ctx.single ? 'Download' : '';
+    // reloaded/updated since this page opened (on a site that never reloads its page, like bdsmlr, that's easy to miss)
+    const label = !BD.alive() ? 'Refresh page to use' : running ? 'Downloading...' : bulksOf(ctx).length ? 'Download all' : ctx.single ? 'Download' : '';
     if (ui.fabLabel === label) return;
     ui.fabLabel = label;
     ui.fab.innerHTML = ICON + (label ? '<span>' + label + '</span>' : '');
@@ -721,7 +1006,9 @@ textarea.fld{min-height:52px;resize:vertical}
     } catch (err) {}
     if (!t) return scheduleHide();
     clearTimeout(hideT);
-    if (!cur || cur.el !== t.el) setBtn('idle');
+    // show THIS post's own status (idle, or still busy/just-finished if a click on it is still in flight) - never
+    // blindly 'idle', which would stomp on a genuinely in-progress or just-completed download for this exact post.
+    if (!cur || cur.el !== t.el) setBtn(opState.get(t.el) || 'idle');
     cur = t;
     place();
   }
@@ -769,27 +1056,50 @@ textarea.fld{min-height:52px;resize:vertical}
   BD.toast = toast;
 
   async function downloadTarget(t) {
-    setBtn('busy');
+    const el = t.el;
+    if (opState.get(el) === 'busy') return; // already downloading this exact post - a stray double click shouldn't start a second save
+    opState.set(el, 'busy');
+    if (cur && cur.el === el) setBtn('busy');
+    let state = 'ok';
     try {
+      if (!BD.alive()) throw new Error(BD.RELOADED_MSG);
       let post = await site.resolve(t.ref);
+      if (post && post.handled) {
+        // the site module did the whole job itself (or the user closed its quality list)
+        if (post.notice) toast(post.notice);
+        opState.delete(el);
+        if (cur && cur.el === el) setBtn('idle');
+        return;
+      }
       if (post && post.variants) post = await BD.chooseVariant(post); // RedGIFs: saves the quality from Settings (HD by default)
       if (!post || !post.files.length) throw new Error('No downloadable media found here.');
       const res = await BD.saveFiles(post);
       if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
       if (res.stop) throw new Error(res.stop);
       if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
-      setBtn('ok');
       toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (res.failed ? ` (${res.failed} failed)` : '') + (post.notice ? ' - ' + post.notice : ''));
     } catch (e) {
-      setBtn('err');
+      state = 'err';
       toast(e.message || String(e), true);
     }
-    setTimeout(() => cur && setBtn('idle'), 2500);
+    opState.set(el, state);
+    if (cur && cur.el === el) setBtn(state);
+    setTimeout(() => {
+      if (opState.get(el) === state) opState.delete(el); // only clear it if a newer click on this same post hasn't already replaced it
+      if (cur && cur.el === el) setBtn(opState.get(el) || 'idle');
+    }, 2500);
   }
 
+  const previewing = new Set(); // target elements with a preview request already in flight (pre-modal)
   // The preview button: open the player (HD/SD, sound, proxy button) for what is under the cursor, and save the pick.
   async function previewTarget(t) {
-    if (ui) ui.pb.classList.add('busy');
+    const el = t.el;
+    if (previewing.has(el)) return; // a stray double click shouldn't resolve this same post twice
+    previewing.add(el);
+    const showBusy = (on) => {
+      if (ui && cur && cur.el === el) ui.pb.classList.toggle('busy', on); // only while this exact post is the one being hovered
+    };
+    showBusy(true);
     try {
       let post = await site.resolve(t.ref);
       if (!post.variants) {
@@ -797,7 +1107,7 @@ textarea.fld{min-height:52px;resize:vertical}
         if (!f) throw new Error('Nothing to preview here (no video).');
         post.variants = [{ key: 'video', label: 'Video', url: f.url, name: f.name }];
       }
-      if (ui) ui.pb.classList.remove('busy');
+      showBusy(false);
       const choice = await BD.previewVideo(post);
       if (!choice) return;
       if (choice.remember) await BD.saveSetting({ redgifsQuality: choice.key === 'sd' ? 'sd' : 'hd' }).catch(() => {});
@@ -810,7 +1120,8 @@ textarea.fld{min-height:52px;resize:vertical}
     } catch (e) {
       toast(e.message || String(e), true);
     } finally {
-      if (ui) ui.pb.classList.remove('busy');
+      showBusy(false);
+      previewing.delete(el);
     }
   }
   BD.previewTarget = previewTarget;
@@ -966,6 +1277,25 @@ textarea.fld{min-height:52px;resize:vertical}
     });
   };
 
+  BD.h = h;
+  BD.overlay = (el) => {
+    ui.root.append(el);
+  };
+  // a card in the middle of the page; returns close(). onDismiss runs when the user clicks outside it.
+  BD.modal = function (card, onDismiss) {
+    const modal = h('div', { class: 'modal' }, card);
+    const close = () => modal.remove();
+    modal.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (e.target === modal) {
+        close();
+        if (onDismiss) onDismiss();
+      }
+    });
+    ui.root.append(modal);
+    return close;
+  };
+
   function openPanel(open) {
     panelOpen = open;
     if (!ui) return;
@@ -1099,7 +1429,7 @@ textarea.fld{min-height:52px;resize:vertical}
     out.push(h('div', { class: 'bar' + (pct == null && active ? ' ind' : '') }, fill));
     out.push(
       h('div', {}, s.total ? `${s.seen} / ${s.total} posts (${pct}%)` : `${s.seen} posts checked`),
-      h('div', { class: 'mut' }, `${s.files} files saved · ${s.done} new posts · ${s.skipped} skipped (already had)` + (s.dupes ? ` · ${s.dupes} repeat files skipped (same media in another post)` : '') + ` · ${s.failed} failed`)
+      h('div', { class: 'mut' }, `${s.files} files saved · ${s.done} new posts · ${s.skipped} skipped (already had)` + (s.dupes ? ` · ${s.dupes} repeat files skipped (same media in another post)` : '') + (s.gifs ? ` · ${s.gifs} old MP4s redone as GIFs` : "") + ` · ${s.failed} failed`)
     );
     if (job.folder || job.where) out.push(h('div', { class: 'mut' }, 'Saving to: ' + (job.where || 'Downloads/') + (job.folder || '')));
     if (job.status === 'starting') out.push(h('div', { class: 'mut' }, 'Starting...'));
@@ -1133,11 +1463,14 @@ textarea.fld{min-height:52px;resize:vertical}
   }
 
   /* ------------------------------------------------------------- registration */
+  BD.runBulk = runBulk; // (for tests - the panel's buttons are the normal way in)
   BD.register = function (s) {
     BD.sites[s.platform] = s;
     if (typeof document === 'undefined') return; // unit tests
     site = s;
+    claimPage();
     const init = () => {
+      if (!BD.isCurrent()) return; // a newer copy already owns this page
       if (!ui) buildUI();
       else applyFab();
     };

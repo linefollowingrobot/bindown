@@ -336,7 +336,9 @@
               { key: 'targets', type: 'textarea', label: 'Subreddits or profiles (one per line or comma-separated)', placeholder: 'r/pics\nr/aww\nu/someone', default: d.targets },
               { key: 'sort', type: 'select', label: 'Sort by', options: SORTS, default: d.sort },
               { key: 't', type: 'select', label: 'Time range', options: TIMES, default: d.t, showIf: (v) => v.sort === 'top' || v.sort === 'controversial' },
-              { key: 'limit', type: 'text', label: 'How many posts', placeholder: '100, or 10% , or all', default: '100', hint: 'A number (100), a percentage of the listing (10% = the top tenth), or "all". Reddit lists at most about 1000 posts per sort.' },
+              // defaults to "all": the button is labelled "download subreddits/profiles", so clicking it as-is should
+              // mean everything (up to what Reddit itself will list), not a quiet 100-post cap the user never asked for
+              { key: 'limit', type: 'text', label: 'How many posts', placeholder: '100, or 10%, or all', default: 'all', hint: 'A number (100), a percentage of the listing (10% = the top tenth), or "all" (the default). Reddit lists at most about 1000 posts per sort.' },
               { key: 'minScore', type: 'number', label: 'Minimum score (optional)', placeholder: '0', default: '' },
             ],
             plan: (job, vals) => bulkPlan(vals),

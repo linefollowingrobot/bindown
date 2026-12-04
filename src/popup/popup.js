@@ -9,6 +9,7 @@ const DEFAULTS = {
   useProxy: true,
   dedupeMedia: true,
   dedupeSimilar: true,
+  bdsmlrGifify: true,
   proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
 };
 
@@ -23,6 +24,7 @@ async function load() {
   $('pl').value = s.proxies.join('\n');
   $('dd').checked = s.dedupeMedia !== false;
   $('ds').checked = s.dedupeSimilar !== false;
+  $('gf').checked = s.bdsmlrGifify !== false;
   const { imgs = [] } = await api.storage.local.get('imgs');
   $('imgCount').textContent = imgs.length + ' remembered';
   const { media = {} } = await api.storage.local.get('media');
@@ -75,6 +77,7 @@ $('save').addEventListener('click', async () => {
       useProxy: $('px').checked,
       dedupeMedia: $('dd').checked,
       dedupeSimilar: $('ds').checked,
+      bdsmlrGifify: $('gf').checked,
       proxies: proxies.length ? proxies : DEFAULTS.proxies,
     },
   });

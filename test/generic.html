@@ -1,0 +1,118 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>BinDown generic-site tests</title>
+<style>body{font:14px monospace;padding:20px;background:#f8fafc}.ok{color:#15803d}.bad{color:#b91c1c;font-weight:bold}</style></head>
+<body><h3>BinDown generic-site tests (any website: pictures, HLS, DASH)</h3><div id="out"></div>
+<div id="fix" style="width:300px">
+  <a href="/full/photo.jpg"><img id="linked" src="/thumb.jpg" width="200" height="120"></a>
+  <img id="set" src="/s.jpg" srcset="/s.jpg 200w, /l.jpg?w=1,2 1600w, /m.jpg 800w" width="200" height="120">
+  <video id="vid" width="300" height="170"></video>
+</div>
+<script>
+window.__BD_TEST = true;
+globalThis.chrome = { runtime: { id: 't', sendMessage: async () => ({}) }, storage: { local: { get: async () => ({}) } } };
+</script>
+<script src="../src/content/core.js"></script>
+<script src="../src/content/common/streams.js"></script>
+<script src="../src/content/sites/generic.js"></script>
+<script src="../src/grab/grab.js"></script>
+<script>
+const out = document.getElementById('out');
+const results = [];
+function eq(name, a, b) {
+  const ok = JSON.stringify(a) === JSON.stringify(b);
+  results.push(ok);
+  out.insertAdjacentHTML('beforeend', `<div class="${ok ? 'ok' : 'bad'}">${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : ' got ' + JSON.stringify(a) + ' want ' + JSON.stringify(b)}</div>`);
+}
+const S = BDStreams, G = BinDown.sites.web.__test;
+const base = 'https://cdn.example/x/';
+const path = (u) => u.replace(/^https?:\/\/[^/]+/, '');
+
+(async () => {
+  // ---- HLS
+  const master = S.parseM3U8('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360,CODECS="a,b"\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1920x1080\nhi.m3u8\n', base + 'm.m3u8');
+  eq('HLS qualities, best first', master.variants.map((v) => [v.height, path(v.url)]), [[1080, '/x/hi.m3u8'], [360, '/x/low.m3u8']]);
+  const media = S.parseM3U8('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-KEY:METHOD=AES-128,URI="k.bin"\n#EXTINF:4,\n#EXT-X-BYTERANGE:100@0\nall.ts\n#EXTINF:4,\n#EXT-X-BYTERANGE:50\nall.ts\n#EXT-X-ENDLIST\n', base + 'v.m3u8');
+  eq('HLS byte ranges, sequence, key', media.segments.map((s) => [s.range, s.seq, path(s.key.uri)]), [['bytes=0-99', 7, '/x/k.bin'], ['bytes=100-149', 8, '/x/k.bin']]);
+  eq('HLS length / finished', [media.duration, media.live, media.drm], [8, false, false]);
+  eq('HLS without an end marker is live', S.parseM3U8('#EXTM3U\n#EXTINF:4,\na.ts\n', base).live, true);
+  eq('HLS FairPlay is DRM', S.parseM3U8('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery"\n#EXTINF:4,\na.ts\n', base).drm, true);
+
+  // ---- DASH
+  const mpd = S.parseMPD(`<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S"><Period>
+    <AdaptationSet mimeType="video/mp4"><SegmentTemplate initialization="$RepresentationID$/init.mp4" media="$RepresentationID$/$Number%03d$.m4s" duration="4" startNumber="1"/>
+      <Representation id="lo" width="640" height="360" bandwidth="1"/><Representation id="hd" width="1280" height="720" bandwidth="2"/></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4"><Representation id="au" bandwidth="1"><SegmentTemplate media="a_$Time$.m4s" timescale="1"><SegmentTimeline><S t="0" d="2" r="2"/><S d="2"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet>
+  </Period></MPD>`, base + 'm.mpd');
+  eq('DASH qualities, best first', mpd.videos.map((v) => v.id), ['hd', 'lo']);
+  eq('DASH numbered segments', mpd.videos[0].segments.map((s) => path(s.url)), ['/x/hd/001.m4s', '/x/hd/002.m4s']);
+  eq('DASH timeline segments', mpd.audios[0].segments.map((s) => path(s.url)), ['/x/a_0.m4s', '/x/a_2.m4s', '/x/a_4.m4s', '/x/a_6.m4s']);
+  eq('DASH ContentProtection is DRM', S.parseMPD('<MPD><Period><AdaptationSet mimeType="video/mp4"><ContentProtection/></AdaptationSet></Period></MPD>', base).drm, true);
+
+  // ---- pictures
+  eq('picture: linked original wins', path(G.imageCandidates(document.getElementById('linked'))[0]), '/full/photo.jpg');
+  eq('picture: widest srcset entry', path(G.imageCandidates(document.getElementById('set'))[0]), '/l.jpg?w=1,2');
+
+  // ---- what a video offers
+  const files = { [base + 'm.m3u8']: '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=1280x720\nhi.m3u8\n', [base + 'hi.m3u8']: '#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n', [base + 'drm.m3u8']: '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n' };
+  const seen = Object.keys(files).map((url) => ({ url, kind: 'hls' }));
+  const options = await G.videoOptions(document.getElementById('vid'), seen, async (u) => files[u]);
+  eq("a master's own playlists are not listed twice; DRM is greyed out", options.map((o) => [o.label.split(' ')[0], !!o.disabled]), [['720p', false], ['Video', true]]);
+
+  // ---- parts of a video, and live streams
+  eq('times: m:ss and seconds', [G.seconds('1:30'), G.seconds('1:02:03'), G.seconds('45'), G.seconds(''), G.seconds('x')], [90, 3723, 45, 0, 0]);
+  const four = [1, 2, 3, 4].map((n) => ({ n, duration: 10 }));
+  eq('a part keeps the segments that overlap it', [BDGrab.clip(four, 15, 25).map((s) => s.n), BDGrab.clip(four, 30, 0).map((s) => s.n), BDGrab.clip(four, 0, 0).length], [[2, 3], [4], 4]);
+  const liveFetch = window.fetch;
+  window.fetch = async (u) => new Response(u.split('/').pop() + ';');
+  let tick = 0;
+  const reader = async () => {
+    const first = tick++; // the window slides one segment per poll
+    return { segments: [0, 1, 2, 3, 4].map((i) => ({ url: base + 'p' + (first + i), seq: first + i, duration: 2 })), target: 2, ended: false };
+  };
+  const live = await BDGrab.recordLive([reader], { before: 4, after: 6 }, { stopped: () => false, progress: () => {}, sleep: async () => {} });
+  eq('live: the last 4 s kept, then 6 s more', await live[0].blob.text(), 'p3;p4;p5;p6;p7;');
+  window.fetch = liveFetch;
+  const liveMpd = S.parseMPD(`<MPD type="dynamic" availabilityStartTime="${new Date(Date.now() - 101000).toISOString()}" timeShiftBufferDepth="PT20S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate media="$Number$.m4s" duration="4" startNumber="1"/><Representation id="v" height="1"/></AdaptationSet></Period></MPD>`, base + 'l.mpd');
+  eq('live DASH numbered by the clock', liveMpd.videos[0].segments.map((s) => path(s.url)), ['/x/21.m4s', '/x/22.m4s', '/x/23.m4s', '/x/24.m4s', '/x/25.m4s']);
+
+  // ---- finding media the pointer can't hit
+  const ghost = document.createElement('img');
+  ghost.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==';
+  ghost.style.cssText = 'position:fixed;right:0;bottom:0;width:150px;height:150px;pointer-events:none';
+  document.body.append(ghost);
+  const at = [innerWidth - 70, innerHeight - 70];
+  const hit = G.findMedia(G.stackAt(...at), ...at);
+  eq('a pointer-events:none picture is still found', hit && hit.el === ghost, true);
+  ghost.remove();
+
+  // ---- players that haven't been started
+  const idle = document.createElement('video');
+  idle.setAttribute('poster', '//thumb.wikimedia.org/wikipedia/commons/thumb/c/cc/Cat_door.webm/250px-Cat_door.webm.jpg?x=1');
+  eq('Wikimedia video before play', (await G.videoOptions(idle, [], async () => '')).map((o) => o.url), ['https://upload.wikimedia.org/wikipedia/commons/c/cc/Cat_door.webm']);
+  const lazy = document.createElement('video');
+  lazy.setAttribute('data-src', 'https://cdn.example/clip.mp4');
+  eq('file named only in a data- attribute', (await G.videoOptions(lazy, [], async () => '')).map((o) => o.url), ['https://cdn.example/clip.mp4']);
+
+  // ---- download page: fetch, decrypt (AES-128), join in order
+  const raw = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['encrypt']);
+  const lock = async (text, seq) => {
+    const iv = new Uint8Array(16);
+    new DataView(iv.buffer).setUint32(12, seq);
+    return crypto.subtle.encrypt({ name: 'AES-CBC', iv }, key, new TextEncoder().encode(text));
+  };
+  const server = { 'k.bin': raw, 'one.ts': await lock('first-', 0), 'two.ts': await lock('second', 1), 'e.m3u8': '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k.bin"\n#EXTINF:4,\none.ts\n#EXTINF:4,\ntwo.ts\n#EXT-X-ENDLIST\n' };
+  const realFetch = window.fetch;
+  window.fetch = async (u) => new Response(server[u.split('/').pop()]);
+  const done = await BDGrab.assemble(await BDGrab.hlsTracks({ url: base + 'e.m3u8' }), () => {});
+  eq('encrypted HLS is decrypted and joined in order', [await done[0].blob.text(), done[0].ext], ['first-second', 'ts']);
+  window.fetch = realFetch;
+
+  document.title = `${results.filter(Boolean).length}/${results.length} passed`;
+  out.insertAdjacentHTML('afterbegin', `<b>${document.title}</b>`);
+})().catch((e) => {
+  document.title = 'crashed: ' + e.message;
+  out.insertAdjacentHTML('beforeend', `<div class="bad">${e.stack}</div>`);
+});
+</script>
+</body></html>
