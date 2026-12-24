@@ -45,6 +45,7 @@ globalThis.chrome = {
 <script src="../src/content/sites/pinterest.js"></script>
 <script src="../src/content/sites/reddit.js"></script>
 <script src="../src/content/sites/twitter-extract.js"></script>
+<script src="../src/content/sites/twitter-hook.js"></script>
 <script src="../src/content/sites/twitter.js"></script>
 <script src="../src/content/sites/redgifs.js"></script>
 <script src="../src/content/phash.js"></script>
@@ -323,6 +324,25 @@ setTimeout(async () => {
   eq('X new data: original photo + best mp4, dated from created_at_ms', np.files.map(f => [f.url, f.name]), [['https://pbs.twimg.com/media/NewPhotoA?format=png&name=orig', '2022-10-26_elonmusk_1585341984679469056_1.png'], ['https://video.twimg.com/ext_tw_video/1585341912877146112/pu/vid/1920x1080/hi.mp4', '2022-10-26_elonmusk_1585341984679469056_2.mp4']]);
   eq('X media keys: the same id from the page and from the data', [TW.mediaKeyOf('https://pbs.twimg.com/media/Bh6_WC9CIAEaH2L?format=jpg&name=small'), TW.mediaKeyOf('https://pbs.twimg.com/media/Bh6_WC9CIAEaH2L.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/ext_tw_video_thumb/158/pu/img/a.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/amplify_video_thumb/159/img/b.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/tweet_video_thumb/GifKey.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/profile_images/1/me.jpg'), TW.mediaKeyOf('https://example.com/media/x.jpg')], ['media/Bh6_WC9CIAEaH2L', 'media/Bh6_WC9CIAEaH2L', 'ext_tw_video_thumb/158', 'amplify_video_thumb/159', 'tweet_video_thumb/GifKey', null, null]);
   eq('X post time from its id', new Date(TW.idTime('1585341984679469056')).toISOString().slice(0, 10), '2022-10-26');
+  eq('X video: the lower mp4 qualities ride along as fallbacks, best first', [np.files[1].fallbacks, tp.files[1].fallbacks, np.files[0].fallbacks], [[{ url: 'https://video.twimg.com/ext_tw_video/1585341912877146112/pu/vid/480x270/lo.mp4' }], [{ url: 'https://video.twimg.com/ext_tw_video/555/pu/vid/avc1/640x360/lo.mp4' }], undefined]);
+  eq('X playlists: only a video\'s main playlist names it (its qualities, audio and other hosts do not)', [
+    __BDX.playlistKey('https://video.twimg.com/amplify_video/2133054442027335680/pl/hsyR4CIZkgRvfGrV.m3u8?tag=29&v=e4a'),
+    __BDX.playlistKey('https://video.twimg.com/ext_tw_video/1585341912877146112/pu/pl/TyyErONagoNhghKI.m3u8?tag=14&v=9a8'),
+    __BDX.playlistKey('https://video.twimg.com/amplify_video/2133054442027335680/pl/avc1/1280x720/cE_NHuQLEhv4eLiy.m3u8'),
+    __BDX.playlistKey('https://video.twimg.com/amplify_video/2133054442027335680/pl/mp4a/128000/EyIyS0NIQrahUYv7.m3u8'),
+    __BDX.playlistKey('https://example.com/amplify_video/1/pl/x.m3u8')], ['amplify_video_thumb/2133054442027335680', 'ext_tw_video_thumb/1585341912877146112', null, null, null]);
+  // X's server-rendered pages: the page decodes what X's server streamed in with JSON.parse - the hook learns those
+  // posts too, and the page gets exactly what it always got
+  {
+    const ssr = JSON.stringify({ data: { tweetResult: { result: { __typename: 'Tweet', rest_id: '1900000000000001234', core: { user_results: { result: { core: { screen_name: 'ssr' } } } }, legacy: { entities: {} },
+      media_entities2: [{ type: 'video', media_url_https: 'https://pbs.twimg.com/amplify_video_thumb/1900000000000001235/img/a.jpg', video_info: { variants: [{ content_type: 'video/mp4', bitrate: 5, url: 'https://video.twimg.com/amplify_video/1900000000000001235/vid/avc1/1280x720/a.mp4' }] } }] } } } });
+    const back = JSON.parse(ssr);
+    await new Promise((r) => setTimeout(r, 60));
+    const learned = TW.tweets.get('1900000000000001234');
+    let bad = null; try { JSON.parse('{nope'); } catch (e) { bad = e.name; }
+    eq('X server-rendered data: learned from the page\'s own JSON.parse (op "page"), the page\'s result untouched', [learned && learned.user, learned && learned.media[0].variants[0].url, TW.timeline.some((x) => x.id === '1900000000000001234' && x.op === 'page'), back.data.tweetResult.result.rest_id, JSON.parse('{"a":1}', (k, v) => (k === 'a' ? 2 : v)).a, bad, JSON.parse.name, JSON.parse.length],
+      ['ssr', 'https://video.twimg.com/amplify_video/1900000000000001235/vid/avc1/1280x720/a.mp4', true, '1900000000000001234', 2, 'SyntaxError', 'parse', 2]);
+  }
 
   // ---- X hover button on the rebuilt page: no data-testid, no <time>; the picture link is an overlay beside the <img> ----
   {
@@ -369,12 +389,56 @@ setTimeout(async () => {
     window.fetchJsonReply = () => new Error('HTTP 403 from cdn.syndication.twimg.com');
     calls.length = 0;
     const pv = await X.resolve({ id: '1900000000000000500' });
-    eq('X post with a video not in the data: public service tried, then the page pictures with a notice', [calls.some(c => c.type === 'bd:fetchJson'), pv.files.map(f => f.url), /video could not be read/.test(pv.notice)], [true, ['https://pbs.twimg.com/media/NewPicA?format=jpg&name=orig', 'https://pbs.twimg.com/media/NewPicB?format=png&name=orig'], true]);
+    eq('X post with a video not in the data: public service tried, then the page pictures with a notice', [calls.some(c => c.type === 'bd:fetchJson'), pv.files.map(f => f.url), /^one video could not be read yet - play it/.test(pv.notice)], [true, ['https://pbs.twimg.com/media/NewPicA?format=jpg&name=orig', 'https://pbs.twimg.com/media/NewPicB?format=png&name=orig'], true]);
     let ne = null;
     try { await X.resolve({ id: '1900000000000000999' }); } catch (e) { ne = e.message; }
-    eq('X post with nothing to go on: says to refresh', /Could not load this post \(HTTP 403.*Refresh the page/.test(ne), true);
+    eq('X post with nothing to go on: says which service refused, and to refresh', /^Could not load this post: X's page has not loaded this post's details, and X's public embed service could not help either \(HTTP 403 from cdn\.syndication.*Refresh the page/.test(ne), true);
+    // once X's player has loaded the video's playlist: the video comes from it (in a BinDown tab), no public service
+    const day = BD.util.ymd(new Date(TW.idTime('1900000000000000500')));
+    window.postMessage({ __bindown: 1, site: 'x', t: 'playlists', list: [['amplify_video_thumb/1900000000000000888', 'https://video.twimg.com/amplify_video/1900000000000000888/pl/Abc.m3u8?tag=29']] }, location.origin);
+    await new Promise((r) => setTimeout(r, 30));
+    calls.length = 0;
+    const ph = await X.resolve({ id: '1900000000000000500' });
+    const grab = calls.find(c => c.type === 'bd:grab');
+    eq('X video known only by its playlist: pictures saved, the video sent to the BinDown tab as an HLS job, no public service', [calls.some(c => c.type === 'bd:fetchJson'), ph.files.length, grab && grab.job, /^the video is downloading in the new BinDown tab$/.test(ph.notice)],
+      [false, 2, { kind: 'hls', url: 'https://video.twimg.com/amplify_video/1900000000000000888/pl/Abc.m3u8?tag=29', name: day + '_alice_1900000000000000500_3', ext: 'mp4', folder: 'twitter/alice', referer: location.href }, true]);
+    // a GIF needs nothing: its file follows from its poster
+    vtile.querySelector('video').setAttribute('poster', 'https://pbs.twimg.com/tweet_video_thumb/GifKey2?format=webp&name=large');
+    calls.length = 0;
+    const pg = await X.resolve({ id: '1900000000000000500' });
+    eq('X GIF not in the data: its mp4 from the poster, nothing else asked', [pg.files.map(f => f.url)[2], calls.some(c => c.type === 'bd:fetchJson' || c.type === 'bd:grab'), pg.notice], ['https://video.twimg.com/tweet_video/GifKey2.mp4', false, undefined]);
+    // a post that is only a video, not played yet: a message that says what to do
+    const va = document.createElement('article');
+    va.innerHTML = `<a href="/erin/status/1900000000000000950">1h</a><div style="width:300px;height:180px"><div role="group" aria-label="Video" style="width:100%;height:100%"><video poster="https://pbs.twimg.com/amplify_video_thumb/1900000000000000951/img/z.jpg" style="display:block;width:300px;height:180px"></video></div></div>`;
+    box.append(va);
+    let nv = null;
+    try { await X.resolve({ id: '1900000000000000950' }); } catch (e) { nv = e.message; }
+    window.postMessage({ __bindown: 1, site: 'x', t: 'playlists', list: [['amplify_video_thumb/1900000000000000951', 'https://video.twimg.com/amplify_video/1900000000000000951/pl/Z.m3u8']] }, location.origin);
+    await new Promise((r) => setTimeout(r, 30));
+    calls.length = 0;
+    const only = await X.resolve({ id: '1900000000000000950' });
+    eq('X post that is only a video: "play it, then try again" until its playlist is known, then handed to the BinDown tab', [/^Could not read this post's video yet: .*\(HTTP 403.*Play the video for a moment/.test(nv), only, calls.filter(c => c.type === 'bd:grab').map(c => c.job.name)],
+      [true, { handled: true, notice: 'The video is downloading in the new BinDown tab' }, [BD.util.ymd(new Date(TW.idTime('1900000000000000950'))) + '_erin_1900000000000000950']]);
     window.fetchJsonReply = null;
     box.remove();
+  }
+  // ---- folder mode: when the server refuses a file, its fallback addresses are tried (a real folder: this page's private storage) ----
+  if (navigator.storage && navigator.storage.getDirectory) {
+    const opfs = await navigator.storage.getDirectory();
+    const realPicker = window.showDirectoryPicker;
+    window.showDirectoryPicker = async () => opfs;
+    try {
+      await BD.fs.ready(true);
+      const okRes = await BD.fs.save({ platform: 'web', folder: 'bd-fallback-test', files: [{ url: '/no-such-file.mp4', name: 'clip.mp4', fallbacks: [{ url: '/no-such-file-either.mp4' }, { url: '/README.md' }] }] });
+      const text = await BD.fs.readText('bd-fallback-test', 'clip.mp4');
+      const badRes = await BD.fs.save({ platform: 'web', folder: 'bd-fallback-test', files: [{ url: '/no-such-file.mp4', name: 'gone.mp4', fallbacks: [{ url: '/no-such-file-either.mp4' }] }] });
+      const names = (await BD.fs.names('bd-fallback-test')).map((x) => x.name);
+      eq('folder mode: a refused file falls back to its other addresses; when all are refused, nothing is left behind', [okRes.ok, /BinDown/.test(text || ''), badRes.ok, badRes.errors, names], [1, true, 0, ['HTTP 404'], ['clip.mp4']]);
+    } finally {
+      BD.fs.forget();
+      window.showDirectoryPicker = realPicker;
+      await opfs.removeEntry('bd-fallback-test', { recursive: true }).catch(() => {});
+    }
   }
   // ---- Reddit RedGIFs post when RedGIFs is unreachable: Reddit's own copy, with a notice ----
   const rgPost = { id: 'rg1', title: 'T', subreddit: 'gifs', url_overridden_by_dest: 'https://www.redgifs.com/watch/SomeId', preview: { reddit_video_preview: { fallback_url: 'https://v.redd.it/copy1/DASH_480.mp4?source=fallback' } } };

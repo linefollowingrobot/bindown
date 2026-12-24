@@ -1,8 +1,10 @@
 /* X / Twitter: photos, videos and GIFs of single posts, and "download all media" for a profile.
- *  - A page-world hook (twitter-hook.js) learns tweets from the timelines X's own page loads.
- *  - Single post not in what the page loaded: its full-size pictures as the page shows them, else the public syndication
- *    endpoint, which needs no login, optionally through the free proxies in Settings. Your logged-in X requests are never
- *    sent through a proxy.
+ *  - A page-world hook (twitter-hook.js) learns tweets from the data X's own page loads (also what X's server streams
+ *    into the page with its HTML), and the HLS playlist X's player loads for each video.
+ *  - Single post not in what the page loaded: what the page itself shows - its pictures at full size, its GIFs, and its
+ *    videos from the playlist the player loaded (joined in a BinDown tab) - else the public syndication endpoint, which
+ *    needs no login, optionally through the free proxies in Settings. Your logged-in X requests are never sent through
+ *    a proxy.
  *  - Retweets / quote posts share the original's media, and BinDown's media memory saves each picture/video only once. */
 (function (g) {
   'use strict';
@@ -41,6 +43,17 @@
   const timeline = []; // [{ id, op }] in arrival order
   const rtIds = new Set(); // ids that appeared as somebody's retweet
   const byMedia = new Map(); // media key -> id of the tweet it was posted in (an original, not a retweet wrapper)
+  const playlists = new Map(); // media key of a video -> the HLS playlist X's player loaded for it
+  // (the page's own record of what it loaded covers anything requested before the hook was running)
+  function playlistFor(key) {
+    if (!key) return null;
+    if (!playlists.has(key)) {
+      try {
+        for (const e of performance.getEntriesByType('resource')) if (X.playlistKey(e.name) === key) playlists.set(key, e.name);
+      } catch (e) {}
+    }
+    return playlists.get(key) || null;
+  }
   function learn(op, list) {
     for (const t of list) {
       const old = tweets.get(t.id);
@@ -94,13 +107,16 @@
       const r = m.getBoundingClientRect();
       if (r.width < 60 || r.height < 60) continue;
       const tile = tileOf(m, art);
+      // a GIF plays straight from its file; a video only from a blob: address
+      const file = video && /^https:\/\/video\.twimg\.com\//.test(m.currentSrc || m.src || '') ? m.currentSrc || m.src : null;
       const had = seen.get(tile); // a video and its poster picture share one box
       if (had) {
         had.video = had.video || video || !/^media\//.test(key || '');
         had.key = had.key || key;
+        had.file = had.file || file;
         continue;
       }
-      const it = { tile, key, video: video || !/^media\//.test(key), src: video ? null : m.currentSrc || m.getAttribute('src') };
+      const it = { tile, key, video: video || !/^media\//.test(key), src: video ? null : m.currentSrc || m.getAttribute('src'), file };
       seen.set(tile, it);
       out.push(it);
     }
@@ -124,8 +140,9 @@
     return null;
   }
 
-  // Full-size pictures of a post read off the page itself, for when its data was never seen (on the new page a video
-  // only plays from a blob: address, so videos can't be taken this way): { tweet, videos } or null
+  // A post's media read off the page itself, for when its data was never seen: pictures at full size, GIFs from their
+  // file, videos from the playlist X's player loaded (a video plays only from a blob: address on the new page).
+  // -> { tweet, missing } or null; missing: videos with no address yet (not played, so no playlist was loaded)
   const idTime = (id) => {
     try {
       return id.length >= 15 ? Number(BigInt(id) >> 22n) + 1288834974657 : null; // a post id (since late 2010) carries its own time
@@ -137,16 +154,22 @@
     const media = [];
     const keys = new Set();
     let user = null;
-    let videos = 0;
+    let missing = 0;
     for (const art of document.querySelectorAll('article')) {
       if (!art.querySelector(`a[href*="/status/${id}"]`)) continue;
       for (const it of mediaIn(art)) {
         const s = postOf(it, art);
-        if (!s || s.id !== id || keys.has(it.key)) continue;
-        keys.add(it.key);
+        if (!s || s.id !== id || (it.key && keys.has(it.key))) continue;
+        if (it.key) keys.add(it.key);
         user = user || s.user;
         if (it.video) {
-          videos++;
+          const poster = it.key ? `https://pbs.twimg.com/${it.key}.jpg` : '';
+          const gif = /^tweet_video_thumb\/(.+)$/.exec(it.key || '');
+          const file = it.file || (gif ? `https://video.twimg.com/tweet_video/${gif[1]}.mp4` : null);
+          const hls = !file && playlistFor(it.key);
+          if (file) media.push({ type: gif ? 'animated_gif' : 'video', url: poster, variants: [{ url: file, bitrate: 0 }] });
+          else if (hls) media.push({ type: 'video', url: poster, variants: [], hls });
+          else missing++;
           continue;
         }
         let fmt = 'jpg';
@@ -156,18 +179,20 @@
         media.push({ type: 'photo', url: `https://pbs.twimg.com/${it.key}.${fmt}`, variants: [] });
       }
     }
-    return media.length || videos ? { tweet: { id, user, created: idTime(id), media, rtOf: null }, videos } : null;
+    return media.length || missing ? { tweet: { id, user, created: idTime(id), media, rtOf: null }, missing } : null;
   }
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('message', (e) => {
       const d = e.data;
       if (e.source !== window || !d || d.__bindown !== 1 || d.site !== 'x') return;
       if (d.t === 'tweets') learn(d.op, d.tweets || []);
+      if (d.t === 'playlists') for (const [key, url] of d.list || []) if (X.playlistKey(url) === key) playlists.set(key, url);
     });
     window.postMessage({ __bindown: 2, site: 'x' }, location.origin); // ask the hook to replay what it has already seen
   }
 
-  // tweet -> Post (originals only; photos at full size, videos at the best mp4 quality)
+  // tweet -> Post (originals only; photos at full size, videos at the best mp4 quality, the lower ones kept as fallbacks).
+  // post.streams: videos known only by their HLS playlist, for the BinDown download tab
   function tweetToPost(t, folder) {
     let prefix = '';
     try {
@@ -176,6 +201,7 @@
     } catch (e) {}
     const user = t.user || 'unknown';
     const files = [];
+    const streams = [];
     t.media.forEach((m, i) => {
       const n = t.media.length > 1 ? '_' + (i + 1) : '';
       if (m.type === 'photo') {
@@ -184,11 +210,13 @@
         const url = `${base}?format=${fmt}&name=orig`; // the original, not the 680px preview
         if (CDN.test(url)) files.push({ url, name: `${prefix}${user}_${t.id}${n}.${fmt}` });
       } else {
-        const best = m.variants.slice().sort((a, b) => b.bitrate - a.bitrate)[0];
-        if (best && CDN.test(best.url)) files.push({ url: best.url, name: `${prefix}${user}_${t.id}${n}.mp4` });
+        const [best, ...rest] = m.variants.filter((v) => CDN.test(v.url)).sort((a, b) => b.bitrate - a.bitrate);
+        const name = `${prefix}${user}_${t.id}${n}`;
+        if (best) files.push(Object.assign({ url: best.url, name: name + '.mp4' }, rest.length ? { fallbacks: rest.map((v) => ({ url: v.url })) } : {}));
+        else if (m.hls && /^https:\/\/video\.twimg\.com\//.test(m.hls)) streams.push({ url: m.hls, name });
       }
     });
-    return { platform: 'twitter', owner: user, id: t.id, folder: folder || 'twitter/' + user, files };
+    return { platform: 'twitter', owner: user, id: t.id, folder: folder || 'twitter/' + user, files, streams };
   }
 
   // Public syndication endpoint (what embedded tweets use): no login, works for many posts the page didn't load.
@@ -206,21 +234,29 @@
     if (t && t.rtOf && tweets.get(t.rtOf)) t = tweets.get(t.rtOf);
     let notice = '';
     if (!t || !t.media.length) {
-      // not in what the page loaded: its pictures as the page shows them, else X's public embed data
+      // not in what the page loaded: what the page shows, else X's public embed data
       const page = fromPage(ref.id);
-      if (page && page.tweet.media.length && !page.videos) t = page.tweet;
+      if (page && page.tweet.media.length && !page.missing) t = page.tweet;
       else {
         try {
           t = await fetchPublicTweet(ref.id);
         } catch (e) {
-          if (!page || !page.tweet.media.length) throw new Error(`Could not load this post (${e.message}). Refresh the page and try again.`);
+          // say which service refused: a 403 from X's embed service is not the video file being refused
+          const why = `X's page has not loaded this post's details, and X's public embed service could not help either (${e.message})`;
+          if (!page) throw new Error(`Could not load this post: ${why}. Refresh the page and try again.`);
+          if (!page.tweet.media.length) throw new Error(`Could not read this post's video yet: ${why}. Play the video for a moment (so X loads it), then try again.`);
           t = page.tweet;
-          notice = `its video${page.videos === 1 ? '' : 's'} could not be read - refresh the page and try again`;
+          notice = page.missing ? `${page.missing === 1 ? 'one video' : page.missing + ' videos'} could not be read yet - play ${page.missing === 1 ? 'it' : 'them'} for a moment, then try again` : '';
         }
       }
     }
     const post = tweetToPost(t);
-    if (!post.files.length) throw new Error('No downloadable media in this post.');
+    if (!post.files.length && !post.streams.length) throw new Error('No downloadable media in this post.');
+    // videos known only by the playlist X's player loaded: their pieces are fetched and joined in a BinDown tab
+    for (const s of post.streams) await BD.send({ type: 'bd:grab', job: { kind: 'hls', url: s.url, name: s.name, ext: 'mp4', folder: post.folder, referer: location.href } });
+    const streaming = post.streams.length ? `${post.streams.length === 1 ? 'the video is' : 'the videos are'} downloading in the new BinDown tab` : '';
+    notice = [streaming, notice].filter(Boolean).join('; ');
+    if (!post.files.length) return { handled: true, notice: notice.charAt(0).toUpperCase() + notice.slice(1) };
     if (notice) post.notice = notice;
     return post;
   }
@@ -260,7 +296,9 @@
     // (rtIds is kept for reference; the author / wrapper checks below are what filter)
     // X names its media-tab query differently over time (UserMedia, UserVideoTimeline, ...), so match loosely
     let relaxed = false; // fallback: if the expected queries produced nothing, take any tweet authored by this user
-    const opOk = scan === 'media' ? (op) => relaxed || /^User(Media|VideoTimeline|PhotoTimeline|Photos|Videos|Highlights)/i.test(op) : (op) => relaxed || op === 'UserTweets';
+    // 'page': what X's server streamed in with a page opened directly (the profile's first posts); the author checks
+    // below keep other profiles' posts out of it
+    const opOk = scan === 'media' ? (op) => relaxed || op === 'page' || /^User(Media|VideoTimeline|PhotoTimeline|Photos|Videos|Highlights)/i.test(op) : (op) => relaxed || op === 'page' || op === 'UserTweets';
     return {
       title: `@${user} (${scan === 'media' ? 'Media tab' : 'Posts tab'})`,
       platform: 'twitter',
@@ -406,6 +444,6 @@
       return ctx;
     },
   };
-  site.__test = { tweetToPost, statusFromPath, profileFromPath, synToken, learn, tweets, timeline, publicPlan, resolve, mediaKeyOf, fromPage, idTime };
+  site.__test = { tweetToPost, statusFromPath, profileFromPath, synToken, learn, tweets, timeline, publicPlan, resolve, mediaKeyOf, fromPage, idTime, playlists, playlistFor };
   BD.register(site);
 })(globalThis);

@@ -65,5 +65,16 @@
     return { id: String(t.id_str || t.id), user: (t.user && t.user.screen_name) || null, created: t.created_at || null, media, rtOf: null };
   }
 
-  g.__BDX = { extract, fromLegacyV1, mediaOf };
+  // The main HLS playlist X's player loads for a video -> the media key of the video's poster picture (as twitter.js
+  // mediaKeyOf gives it): video.twimg.com/amplify_video/<id>/pl/<x>.m3u8 -> amplify_video_thumb/<id>, and the older
+  // ext_tw_video/<id>/pu/pl/<x>.m3u8 -> ext_tw_video_thumb/<id>. Its qualities (/pl/avc1/...) are not main playlists.
+  const PLAYLIST = /^https:\/\/video\.twimg\.com\/(amplify_video|ext_tw_video)\/(\d+)\/(?:[a-z]{2}\/)?pl\/[^/?#]+\.m3u8(?:[?#]|$)/;
+  function playlistKey(url) {
+    const m = PLAYLIST.exec(String(url || ''));
+    return m ? `${m[1]}_thumb/${m[2]}` : null;
+  }
+  // JSON text from X's page that may hold posts with photos/videos (checked before it's worth reading)
+  const mayHoldPosts = (s) => typeof s === 'string' && s.length > 300 && s.indexOf('"rest_id"') !== -1 && (s.indexOf('"media_entities2"') !== -1 || s.indexOf('"extended_entities"') !== -1);
+
+  g.__BDX = { extract, fromLegacyV1, mediaOf, playlistKey, mayHoldPosts };
 })(globalThis);

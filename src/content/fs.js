@@ -49,13 +49,24 @@
     }
   }
   async function writeOne(dir, f) {
-    const name = await uniqueName(dir, U.clean(f.name));
     let body = null;
+    let fileName = f.name;
     if (!f.blob) {
-      const res = await fetch(f.url, { credentials: 'omit' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      body = res.body;
+      // other addresses for the same picture/video (a lower quality...) are tried in order when the server refuses one
+      let status = 0;
+      for (const alt of [f, ...(f.fallbacks || [])]) {
+        const res = await fetch(alt.url, { credentials: 'omit' });
+        if (res.ok) {
+          body = res.body;
+          fileName = alt.name || f.name;
+          break;
+        }
+        status = status || res.status;
+        if (res.body) res.body.cancel().catch(() => {});
+      }
+      if (!body) throw new Error('HTTP ' + status);
     }
+    const name = await uniqueName(dir, U.clean(fileName));
     const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
     try {
       if (f.blob) {
