@@ -93,6 +93,78 @@ const path = (u) => u.replace(/^https?:\/\/[^/]+/, '');
   lazy.setAttribute('data-src', 'https://cdn.example/clip.mp4');
   eq('file named only in a data- attribute', (await G.videoOptions(lazy, [], async () => '')).map((o) => o.url), ['https://cdn.example/clip.mp4']);
 
+  // ---- the round button never covers the page's own close x / arrows / menu over a picture
+  {
+    const hb = document.getElementById('bindown-root').shadowRoot.querySelector('.hb:not(.pb)');
+    const overlaps = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+    const corner = (img) => {
+      const a = hb.getBoundingClientRect(), r = img.getBoundingClientRect();
+      return (a.top - r.top < r.height / 2 ? 'top' : 'bottom') + '-' + (a.left - r.left < r.width / 2 ? 'left' : 'right');
+    };
+    // a lightbox: the picture, and the page's controls drawn over it
+    const box = (controls) => {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'position:fixed;left:30px;top:30px;width:320px;height:220px;z-index:1000;background:#000';
+      wrap.innerHTML = `<img src="/photo-${Math.random()}.jpg" width="320" height="220" style="display:block">` + controls;
+      document.body.append(wrap);
+      return wrap;
+    };
+    const hover = (wrap) => {
+      const img = wrap.querySelector('img'), r = img.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      document.elementFromPoint(x, y).dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true, clientX: x, clientY: y }));
+      return img;
+    };
+    const at = (css, w, h) => `position:absolute;${css};width:${w}px;height:${h}px;z-index:2`;
+    let w = box('');
+    let img = hover(w);
+    eq('button: nothing over the picture -> the usual top-right corner', [hb.style.display, corner(img)], ['flex', 'top-right']);
+    w.remove();
+
+    w = box(`<button class="x" aria-label="Close" style="${at('right:6px;top:6px', 32, 32)}">&times;</button>`);
+    img = hover(w);
+    eq('button: a close x in the top-right corner -> moves to the top-left, off the x', [corner(img), overlaps(hb.getBoundingClientRect(), w.querySelector('.x').getBoundingClientRect())], ['top-left', false]);
+    w.remove();
+
+    w = box(`<button class="x" style="${at('right:6px;top:6px', 32, 32)}">x</button><a class="back" href="#" style="${at('left:6px;top:8px', 40, 30)}">&lt;</a>`);
+    img = hover(w);
+    eq('button: controls in both top corners -> a bottom corner, covering neither', [corner(img), [...w.querySelectorAll('.x, .back')].some((c) => overlaps(hb.getBoundingClientRect(), c.getBoundingClientRect()))], ['bottom-right', false]);
+    w.remove();
+
+    w = box(`<div class="x" style="${at('right:10px;top:12px', 26, 26)};cursor:pointer">&times;</div>`);
+    img = hover(w);
+    eq('button: a plain div with a hand cursor (a script-driven close x) counts too', [corner(img), overlaps(hb.getBoundingClientRect(), w.querySelector('.x').getBoundingClientRect())], ['top-left', false]);
+    w.remove();
+
+    w = box(`<a href="/full.jpg" style="${at('left:0;top:0', 320, 220)}"></a>`);
+    img = hover(w);
+    eq('button: a click layer as big as the picture is its own, not a control -> stays top-right', corner(img), 'top-right');
+    w.remove();
+
+    w = box(`<span class="lbl" style="${at('right:6px;top:6px', 60, 20)};color:#fff">1 / 9</span>`);
+    img = hover(w);
+    eq('button: a label (a "1 / 9" counter) is not covered either when another corner is clear', [corner(img), overlaps(hb.getBoundingClientRect(), w.querySelector('.lbl').getBoundingClientRect())], ['top-left', false]);
+    w.remove();
+
+    // PhotoSwipe-like: zoom + close top-right, the counter top-left
+    w = box(`<button class="x" style="${at('right:0;top:0', 100, 60)}">x</button><span class="lbl" style="${at('left:10px;top:12px', 40, 30)};color:#fff">1 / 2</span>`);
+    img = hover(w);
+    eq('button: controls top-right and a counter top-left -> the bottom-right, covering neither', [corner(img), [...w.querySelectorAll('.x, .lbl')].some((c) => overlaps(hb.getBoundingClientRect(), c.getBoundingClientRect()))], ['bottom-right', false]);
+    w.remove();
+
+    // labels everywhere but no control at the top-left: a label is covered rather than the close x
+    w = box(`<button class="x" style="${at('right:4px;top:4px', 40, 40)}">x</button>` + ['left:4px;top:4px', 'right:4px;bottom:4px', 'left:4px;bottom:4px'].map((p) => `<span style="${at(p, 50, 50)}">tag</span>`).join('') + `<div style="${at('right:0;top:50px', 110, 110)}"><span style="display:block;width:100px;height:110px">tag</span></div>`);
+    img = hover(w);
+    eq('button: labels in every free spot -> covers a label, never the close x', overlaps(hb.getBoundingClientRect(), w.querySelector('.x').getBoundingClientRect()), false);
+    w.remove();
+
+    w = box(['right:4px;top:4px', 'left:4px;top:4px', 'right:4px;bottom:4px', 'left:4px;bottom:4px'].map((p) => `<button class="c" style="${at(p, 44, 44)}">.</button>`).join(''));
+    img = hover(w);
+    eq('button: all four corners taken -> further down the right side, still on the picture, covering none', [[...w.querySelectorAll('.c')].some((c) => overlaps(hb.getBoundingClientRect(), c.getBoundingClientRect())), corner(img).endsWith('right'), hb.getBoundingClientRect().bottom <= img.getBoundingClientRect().bottom], [false, true, true]);
+    w.remove();
+    document.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+  }
+
   // ---- download page: fetch, decrypt (AES-128), join in order
   const raw = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey('raw', raw, 'AES-CBC', false, ['encrypt']);

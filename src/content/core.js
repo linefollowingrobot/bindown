@@ -1025,19 +1025,103 @@ textarea.fld{min-height:52px;resize:vertical}
     if (!cur || !cur.el.isConnected) return hideBtn();
     const r = cur.el.getBoundingClientRect();
     if (r.bottom < 50 || r.top > innerHeight - 20 || r.width < 60 || r.height < 60) return hideBtn();
-    const top = Math.min(Math.max(r.top, 0) + 10 + (cur.dy || 0), innerHeight - 50);
-    // cur.maxWidth: for very wide rows (old Reddit) keep the button near the content instead of at the far right edge
-    const rightEdge = cur.maxWidth ? Math.min(r.right, r.left + cur.maxWidth) : r.right;
-    const left = Math.max(cur.corner === 'left' ? Math.max(r.left, 0) + 10 : Math.min(rightEdge, innerWidth) - 50, 4);
+    const spot = spotFor(r);
     ui.hb.style.display = 'flex';
-    ui.hb.style.top = top + 'px';
-    ui.hb.style.left = left + 'px';
+    ui.hb.style.top = spot.top + 'px';
+    ui.hb.style.left = spot.left + 'px';
     // the preview button sits beside the download button (towards the inside of the item)
     if (cur.preview) {
       ui.pb.style.display = 'flex';
-      ui.pb.style.top = top + 'px';
-      ui.pb.style.left = Math.max(cur.corner === 'left' ? left + 44 : left - 44, 4) + 'px';
+      ui.pb.style.top = spot.top + 'px';
+      ui.pb.style.left = spot.pbLeft + 'px';
     } else ui.pb.style.display = 'none';
+  }
+
+  /* ---- where on the item the round button(s) go ----
+   * The site's preferred corner (top-right unless it asks for the left), 10px in. Lightboxes and players often keep
+   * their own close x, arrows or "..." menu in exactly that corner, and our button sits above everything: so the
+   * other top corner, then the bottom ones, then spots further down the preferred side are tried, and the first one
+   * with nothing small of the page's own drawn over the item there wins. Failing that, the first one that at least
+   * covers no clickable control (only a label such as "1 / 9"); failing that, the usual corner. A layer as big as the
+   * item (a link or play area covering the whole picture) is the item's own click area and doesn't count. */
+  const BTN = 38; // .hb size
+  const PB_GAP = 44; // preview button offset
+  const SMALL = 120; // bigger than this (either way) isn't an icon / label sized thing
+  const CLICKABLE = 'button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="switch"], input, select, textarea, label, summary, [onclick]';
+  function spots(r) {
+    const rightEdge = cur.maxWidth ? Math.min(r.right, r.left + cur.maxWidth) : r.right; // old Reddit: keep near the content
+    const top = Math.min(Math.max(r.top, 0) + 10 + (cur.dy || 0), innerHeight - 50);
+    const bottom = Math.max(Math.min(r.bottom, innerHeight) - 10 - BTN, top);
+    const right = Math.max(Math.min(rightEdge, innerWidth) - 50, 4);
+    const left = Math.max(Math.max(r.left, 0) + 10, 4);
+    const R = (t) => ({ top: t, left: right, pbLeft: Math.max(right - PB_GAP, 4) });
+    const L = (t) => ({ top: t, left, pbLeft: left + PB_GAP });
+    const side = cur.corner === 'left' ? L : R;
+    const list = cur.corner === 'left' ? [L(top), R(top), L(bottom), R(bottom)] : [R(top), L(top), R(bottom), L(bottom)];
+    const step = Math.max(12, (bottom - top) / 10); // at most ~10 more spots, however tall the item
+    for (let t = top + step; t < bottom; t += step) list.push(side(Math.round(t)));
+    return list;
+  }
+  // the element a hand cursor comes from - unless that is the item's own clickable box (a card that is one big link)
+  function pointerOrigin(el, item) {
+    let c = null;
+    for (let p = el; p && p.nodeType === 1 && getComputedStyle(p).cursor === 'pointer'; p = p.parentElement) c = p;
+    return c && !c.contains(item) ? c : null;
+  }
+  // What of the page's own is drawn over the item at (x, y): 0 nothing, 1 a small label or badge, 2 a small control
+  function coverAt(x, y) {
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return 0;
+    const item = cur.el;
+    const ir = item.getBoundingClientRect();
+    const small = (q) => q.width <= SMALL && q.height <= SMALL && q.width * q.height < ir.width * ir.height * 0.4;
+    let level = 0;
+    let n = 0;
+    for (const el of document.elementsFromPoint(x, y)) {
+      if (el === ui.host) continue; // our own buttons
+      if (el === item || el.contains(item) || ++n > 12) break; // reached the item: the rest is underneath it
+      let c = el.closest(CLICKABLE);
+      if (c && c.contains(item)) c = null; // a link around the picture is the picture's own
+      c = c || pointerOrigin(el, item);
+      if (c && small(c.getBoundingClientRect())) return 2;
+      if (!c && small(el.getBoundingClientRect())) level = 1;
+    }
+    return level;
+  }
+  // points checked for each (round) button: its middle, just outside its four edges (a small gap to anything), and
+  // the four diagonals of its rim
+  const PROBES = [[BTN / 2, BTN / 2], [BTN / 2, -2], [BTN / 2, BTN + 2], [-2, BTN / 2], [BTN + 2, BTN / 2], [5, 5], [BTN - 5, 5], [5, BTN - 5], [BTN - 5, BTN - 5]];
+  function coverOf(s) {
+    let worst = 0;
+    for (const x of cur.preview ? [s.left, s.pbLeft] : [s.left])
+      for (const [dx, dy] of PROBES) if ((worst = Math.max(worst, coverAt(x + dx, s.top + dy))) === 2) return 2;
+    return worst;
+  }
+  // Checking costs a few hit tests, and place() runs on every scroll event: while the same item keeps moving, keep
+  // the spot already chosen for it and check again once it settles.
+  let spotMemo = { el: null, at: 0, i: 0 };
+  let recheckT = 0;
+  function spotFor(r) {
+    const list = spots(r);
+    const now = Date.now();
+    if (spotMemo.el === cur.el && now - spotMemo.at < 150) {
+      clearTimeout(recheckT);
+      recheckT = setTimeout(() => {
+        spotMemo.at = 0;
+        place();
+      }, 160);
+      return list[Math.min(spotMemo.i, list.length - 1)];
+    }
+    let i = 0;
+    try {
+      let best = 2;
+      for (let k = 0; k < list.length && best > 0; k++) {
+        const c = coverOf(list[k]);
+        if (c < best) [i, best] = [k, c];
+      }
+      if (best === 2) i = 0; // a control everywhere: the usual corner, as before
+    } catch (e) {}
+    spotMemo = { el: cur.el, at: now, i };
+    return list[i];
   }
   function setBtn(state) {
     if (!ui) return;
