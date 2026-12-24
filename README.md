@@ -64,7 +64,7 @@ In "Download all" (Reddit, X, Pinterest, RedGIFs) the same picture or video is s
 
 ## X (Twitter)
 
-- Hover a post's photo/video -> round button (original-size photos, best-quality mp4 for videos/GIFs). A retweet saves the original's media.
+- Hover a post's photo/video -> round button on that photo/video, which saves all of the post's media (original-size photos, best-quality mp4 for videos/GIFs). A retweet saves the original's media; a quoted post's photo saves the quoted post's media. Works on X's rebuilt page (late 2026, no `data-testid` labels) and on the old one. If X's own data for a post wasn't seen, its photos are taken from the page at full size.
 - Profile -> **Download all media**: scans the Media tab (or the Posts tab, optionally including retweets) by scrolling for you; you must be logged in, and X only exposes roughly the latest 3,000 posts of a timeline.
 - Profile -> **Public timeline (no login needed)**: X's public embedded timeline, the latest ~100 posts with media; if X is blocked/geo-restricted for you it retries via the free proxies. Single posts the page can't load use the same public route.
 - Proxies are used **only for public, login-free requests**. Your logged-in X session is never sent through a proxy, so it can't leak. Free proxies are unreliable (on my test network every default one failed), so you can edit the list in the popup.

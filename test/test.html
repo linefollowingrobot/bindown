@@ -307,6 +307,75 @@ setTimeout(async () => {
   eq('X public timeline: retweet collapses onto its original, text-only skipped', [pplan.total, pids], [1, ['1']]);
   window.fetchTextReply = '<html>' + 'x'.repeat(300) + '</html>'; let pe = null; try { await TW.publicPlan('carol'); } catch (e) { pe = e.message; }
   eq('X public timeline: unavailable -> clear message', /no public posts/.test(pe), true);
+  // X's rebuilt page data (late 2026): media in media_entities2, time in details.created_at_ms, retweets under
+  // legacy.retweeted_status_results, quoted posts under quoted_tweet_results; user objects carry no media
+  const newJson = { data: { tweet_result_by_rest_id: { id: 'VHdl', rest_id: '1585341984679469056', result: { __typename: 'Tweet', rest_id: '1585341984679469056',
+    core: { user_results: { rest_id: '44196397', result: { __typename: 'User', rest_id: '44196397', core: { screen_name: 'elonmusk' }, legacy: { entities: {} } } } },
+    details: { created_at_ms: 1666802223000 }, legacy: { entities: { media: [{ expanded_url: 'https://x.com/elonmusk/status/1585341984679469056/video/1' }] }, lang: 'en' },
+    media_entities2: [{ type: 'photo', media_url_https: 'https://pbs.twimg.com/media/NewPhotoA.png' }, { type: 'video', media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/1585341912877146112/pu/img/DwJ7.jpg', video_info: { variants: [
+      { content_type: 'application/x-mpegURL', url: 'https://video.twimg.com/ext_tw_video/1585341912877146112/pu/pl/T.m3u8' }, { bitrate: 256000, content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/1585341912877146112/pu/vid/480x270/lo.mp4' }, { bitrate: 10368000, content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/1585341912877146112/pu/vid/1920x1080/hi.mp4' }] } }],
+    quoted_tweet_results: { result: { __typename: 'Tweet', rest_id: '1585000000000000000', core: { user_results: { result: { core: { screen_name: 'quoted' } } } }, legacy: { entities: {} }, media_entities2: [{ type: 'animated_gif', media_url_https: 'https://pbs.twimg.com/tweet_video_thumb/GifKey.jpg', video_info: { variants: [{ bitrate: 0, content_type: 'video/mp4', url: 'https://video.twimg.com/tweet_video/GifKey.mp4' }] } }] } } } },
+    timeline: [{ rest_id: '1585999999999999999', core: { user_results: { result: { core: { screen_name: 'bob' } } } }, legacy: { entities: {}, retweeted_status_results: { result: { __typename: 'Tweet', rest_id: '1585341984679469056' } } }, media_entities2: [] },
+      { rest_id: '1585999999999999998', legacy: { entities: {} }, details: { full_text: 'words only' }, media_entities2: [] }] } };
+  const nx = __BDX.extract(newJson);
+  eq('X new data: media_entities2 posts, quoted post on its own, retweet linked, user + text-only ignored', nx.map(t => [t.id, t.user, t.media.map(m => m.type).join('+'), t.rtOf]).sort(), [['1585000000000000000', 'quoted', 'animated_gif', null], ['1585341984679469056', 'elonmusk', 'photo+video', null], ['1585999999999999999', 'bob', '', '1585341984679469056']]);
+  const np = TW.tweetToPost(nx.find(t => t.id === '1585341984679469056'));
+  eq('X new data: original photo + best mp4, dated from created_at_ms', np.files.map(f => [f.url, f.name]), [['https://pbs.twimg.com/media/NewPhotoA?format=png&name=orig', '2022-10-26_elonmusk_1585341984679469056_1.png'], ['https://video.twimg.com/ext_tw_video/1585341912877146112/pu/vid/1920x1080/hi.mp4', '2022-10-26_elonmusk_1585341984679469056_2.mp4']]);
+  eq('X media keys: the same id from the page and from the data', [TW.mediaKeyOf('https://pbs.twimg.com/media/Bh6_WC9CIAEaH2L?format=jpg&name=small'), TW.mediaKeyOf('https://pbs.twimg.com/media/Bh6_WC9CIAEaH2L.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/ext_tw_video_thumb/158/pu/img/a.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/amplify_video_thumb/159/img/b.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/tweet_video_thumb/GifKey.jpg'), TW.mediaKeyOf('https://pbs.twimg.com/profile_images/1/me.jpg'), TW.mediaKeyOf('https://example.com/media/x.jpg')], ['media/Bh6_WC9CIAEaH2L', 'media/Bh6_WC9CIAEaH2L', 'ext_tw_video_thumb/158', 'amplify_video_thumb/159', 'tweet_video_thumb/GifKey', null, null]);
+  eq('X post time from its id', new Date(TW.idTime('1585341984679469056')).toISOString().slice(0, 10), '2022-10-26');
+
+  // ---- X hover button on the rebuilt page: no data-testid, no <time>; the picture link is an overlay beside the <img> ----
+  {
+    const pathOf = (el) => { const p = []; for (let n = el; n; n = n.parentNode) p.push(n); p.push(window); return p; };
+    const tileHtml = (img, link, w, h) => `<div class="tl" style="position:relative;width:${w}px;height:${h}px"><div inert style="width:100%;height:100%"><div data-slot="xds-context-menu-trigger" style="width:100%;height:100%"><img src="${img}" style="display:block;width:${w}px;height:${h}px"></div></div>${link ? `<a class="ov" href="${link}" style="position:absolute;inset:0;z-index:10"></a>` : ''}</div>`;
+    const box = document.createElement('div');
+    box.innerHTML = `<article role="none" id="xnew" style="width:600px">
+      <div><img src="https://pbs.twimg.com/profile_images/1/me_normal.jpg" style="width:40px;height:40px"><a class="hdr" href="/alice/status/1900000000000000500">2h</a><span class="txt">hello</span></div>
+      <div id="_r_1_-attachments">
+        ${tileHtml('https://pbs.twimg.com/media/NewPicA?format=jpg&name=small', '/alice/status/1900000000000000500/photo/1', 300, 200)}
+        ${tileHtml('https://pbs.twimg.com/media/NewPicB?format=png&name=small', '/alice/status/1900000000000000500/photo/2', 300, 200)}
+        <div style="width:300px;height:180px"><div role="group" aria-label="Video" style="width:100%;height:100%"><video class="vid" poster="https://pbs.twimg.com/amplify_video_thumb/1900000000000000777/img/p.jpg" style="display:block;width:300px;height:180px"></video></div></div>
+        <div class="quote" style="border:1px solid #999;padding:8px;width:320px"><a href="/bob/status/1900000000000000600">Bob</a>
+          ${tileHtml('https://pbs.twimg.com/media/QuotedPic?format=jpg&name=small', '/bob/status/1900000000000000600/photo/1', 300, 150)}</div>
+      </div></article>
+      <article data-testid="tweet" id="xold" style="width:600px"><a href="/carol/status/1900000000000000700"><time datetime="2026-01-01T00:00:00.000Z">Jan 1</time></a>
+        <a class="oldlink" href="/carol/status/1900000000000000700/photo/1"><div data-testid="tweetPhoto" style="width:300px;height:200px"><img src="https://pbs.twimg.com/media/OldPic?format=jpg&name=small" style="width:300px;height:200px"></div></a></article>`;
+    document.body.append(box);
+    const X = BD.sites.twitter;
+    const xnew = document.getElementById('xnew');
+    const ovs = xnew.querySelectorAll('a.ov');
+    const t1 = X.detectTarget(pathOf(ovs[1]));
+    eq('X new page: hovering the 2nd picture puts the button on THAT picture, for its post', [t1 && t1.el === ovs[1].parentElement, t1 && t1.ref.id], [true, '1900000000000000500']);
+    const tq = X.detectTarget(pathOf(ovs[2]));
+    eq('X new page: a quoted post\'s picture belongs to the quoted post', [tq && tq.el === ovs[2].parentElement, tq && tq.ref.id], [true, '1900000000000000600']);
+    const tt = X.detectTarget(pathOf(xnew.querySelector('.txt')));
+    eq('X new page: on the post\'s text, the button sits on its first picture', [tt && tt.el === ovs[0].parentElement, tt && tt.ref.id], [true, '1900000000000000500']);
+    eq('X new page: the avatar is not media; outside a post, nothing', [X.detectTarget(pathOf(document.getElementById('out'))), X.detectTarget(pathOf(xnew.querySelector('img'))).ref.id], [null, '1900000000000000500']);
+    // a video has no link of its own: X's data says which post it is in
+    TW.learn('TweetDetail', [{ id: '1900000000000000555', user: 'dave', created: null, media: [{ type: 'video', url: 'https://pbs.twimg.com/amplify_video_thumb/1900000000000000777/img/p.jpg', variants: [{ url: 'https://video.twimg.com/amplify_video/1900000000000000777/vid/hi.mp4', bitrate: 9 }] }], rtOf: null }]);
+    const tv = X.detectTarget(pathOf(xnew.querySelector('.vid')));
+    eq('X new page: a video is matched to its post through the page data', [tv && tv.el.contains(xnew.querySelector('.vid')), tv && tv.ref.id], [true, '1900000000000000555']);
+    const old = document.querySelector('#xold a.oldlink');
+    const to = X.detectTarget(pathOf(old.querySelector('img')));
+    eq('X old page (data-testid) still works', [to && to.el.contains(old.querySelector('img')), to && to.ref.id], [true, '1900000000000000700']);
+
+    // not in the page's data: the pictures as the page shows them, at full size, without asking X's public service
+    calls.length = 0;
+    const pr = await X.resolve({ id: '1900000000000000600' });
+    eq('X post not in the page data: its pictures from the page, full size, no public-service request', [pr.files.map(f => [f.url, f.name]), calls.some(c => c.type === 'bd:fetchJson')], [[['https://pbs.twimg.com/media/QuotedPic?format=jpg&name=orig', BD.util.ymd(new Date(TW.idTime('1900000000000000600'))) + '_bob_1900000000000000600.jpg']], false]);
+    // with a video the page can't give, the public service is asked first; if that fails, the pictures are still saved
+    const vtile = xnew.querySelector('.vid').closest('[role=group]').parentElement;
+    vtile.querySelector('video').setAttribute('poster', 'https://pbs.twimg.com/amplify_video_thumb/1900000000000000888/img/q.jpg'); // a video the data never mentioned
+    window.fetchJsonReply = () => new Error('HTTP 403 from cdn.syndication.twimg.com');
+    calls.length = 0;
+    const pv = await X.resolve({ id: '1900000000000000500' });
+    eq('X post with a video not in the data: public service tried, then the page pictures with a notice', [calls.some(c => c.type === 'bd:fetchJson'), pv.files.map(f => f.url), /video could not be read/.test(pv.notice)], [true, ['https://pbs.twimg.com/media/NewPicA?format=jpg&name=orig', 'https://pbs.twimg.com/media/NewPicB?format=png&name=orig'], true]);
+    let ne = null;
+    try { await X.resolve({ id: '1900000000000000999' }); } catch (e) { ne = e.message; }
+    eq('X post with nothing to go on: says to refresh', /Could not load this post \(HTTP 403.*Refresh the page/.test(ne), true);
+    window.fetchJsonReply = null;
+    box.remove();
+  }
   // ---- Reddit RedGIFs post when RedGIFs is unreachable: Reddit's own copy, with a notice ----
   const rgPost = { id: 'rg1', title: 'T', subreddit: 'gifs', url_overridden_by_dest: 'https://www.redgifs.com/watch/SomeId', preview: { reddit_video_preview: { fallback_url: 'https://v.redd.it/copy1/DASH_480.mp4?source=fallback' } } };
   const rgd = RD.filesFromData(rgPost);

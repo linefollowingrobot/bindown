@@ -15,9 +15,23 @@
       .filter((m) => m.url);
   }
   const legacyMedia = (l) => mediaOf((l.extended_entities && l.extended_entities.media) || (l.entities && l.entities.media));
+  // X's current data (late 2026) lists a post's media in media_entities2 (its legacy.entities.media is left with bare
+  // links and no addresses); older responses only have legacy.extended_entities
+  function tweetMedia(o) {
+    const now = mediaOf(o.media_entities2);
+    return now.length || !o.legacy ? now : legacyMedia(o.legacy);
+  }
   function screenName(t) {
     const u = t.core && t.core.user_results && t.core.user_results.result;
     return u ? (u.core && u.core.screen_name) || (u.legacy && u.legacy.screen_name) || null : null;
+  }
+  // id of the tweet a retweet wraps (X renamed retweeted_status_result to retweeted_status_results)
+  function retweetOf(o) {
+    const l = o.legacy || {};
+    const box = l.retweeted_status_results || l.retweeted_status_result || o.retweeted_status_results || o.retweeted_status_result;
+    const rt = box && box.result;
+    const id = rt ? (rt.tweet && rt.tweet.rest_id) || rt.rest_id || null : null;
+    return id ? String(id) : null;
   }
 
   // GraphQL response -> [{ id, user, created, media, rtOf }]  (rtOf: id of the tweet this one retweets)
@@ -29,12 +43,12 @@
         for (const v of o) walk(v, d + 1);
         return;
       }
-      if (o.rest_id && o.legacy && typeof o.legacy === 'object' && (o.legacy.extended_entities || o.legacy.entities)) {
-        const media = legacyMedia(o.legacy);
-        const rt = o.legacy.retweeted_status_result && o.legacy.retweeted_status_result.result;
-        const rtId = rt ? (rt.tweet && rt.tweet.rest_id) || rt.rest_id || null : null;
+      if (o.rest_id && (Array.isArray(o.media_entities2) || (o.legacy && typeof o.legacy === 'object'))) {
+        const media = tweetMedia(o);
+        const rtId = retweetOf(o);
         const id = String(o.rest_id);
-        if ((media.length || rtId) && !out.has(id)) out.set(id, { id, user: screenName(o), created: o.legacy.created_at || null, media, rtOf: rtId ? String(rtId) : null });
+        const created = (o.legacy && o.legacy.created_at) || (o.details && o.details.created_at_ms) || null;
+        if ((media.length || rtId) && !out.has(id)) out.set(id, { id, user: screenName(o), created, media, rtOf: rtId });
       }
       for (const k in o) walk(o[k], d + 1);
     })(root, 0);

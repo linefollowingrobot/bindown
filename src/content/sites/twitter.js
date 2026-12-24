@@ -1,7 +1,8 @@
 /* X / Twitter: photos, videos and GIFs of single posts, and "download all media" for a profile.
  *  - A page-world hook (twitter-hook.js) learns tweets from the timelines X's own page loads.
- *  - Single post not loaded yet (or withheld on your connection): the public syndication endpoint, which needs no login,
- *    optionally through the free proxies in Settings. Your logged-in X requests are never sent through a proxy.
+ *  - Single post not in what the page loaded: its full-size pictures as the page shows them, else the public syndication
+ *    endpoint, which needs no login, optionally through the free proxies in Settings. Your logged-in X requests are never
+ *    sent through a proxy.
  *  - Retweets / quote posts share the original's media, and BinDown's media memory saves each picture/video only once. */
 (function (g) {
   'use strict';
@@ -22,17 +23,140 @@
     return m && !RESERVED.has(m[1].toLowerCase()) ? m[1] : null;
   };
 
+  // The picture/video id inside a twimg address, the same in X's data and on the page:
+  // pbs.twimg.com/media/<key>.jpg (or ?format=), /ext_tw_video_thumb/<id>/..., /amplify_video_thumb/<id>/..., /tweet_video_thumb/<key>.jpg
+  const MEDIA_PATH = /^\/(media|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/([^/?#]+)/;
+  function mediaKeyOf(url) {
+    try {
+      const u = new URL(url, 'https://x.com/');
+      const m = /(^|\.)twimg\.com$/.test(u.hostname) && u.pathname.match(MEDIA_PATH);
+      return m ? m[1] + '/' + m[2].replace(/\.[a-z0-9]+$/i, '') : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
   /* ---- tweets learned from the page ---- */
   const tweets = new Map(); // id -> { id, user, created, media, rtOf }
   const timeline = []; // [{ id, op }] in arrival order
   const rtIds = new Set(); // ids that appeared as somebody's retweet
+  const byMedia = new Map(); // media key -> id of the tweet it was posted in (an original, not a retweet wrapper)
   function learn(op, list) {
     for (const t of list) {
       const old = tweets.get(t.id);
       tweets.set(t.id, Object.assign({}, old, t, { user: t.user || (old && old.user) || null }));
       if (t.rtOf) rtIds.add(t.rtOf);
       timeline.push({ id: t.id, op: op || '' });
+      for (const m of t.media || []) {
+        const k = mediaKeyOf(m.url);
+        const had = k && byMedia.get(k);
+        if (k && (!had || (!t.rtOf && (tweets.get(had) || {}).rtOf))) byMedia.set(k, t.id);
+      }
     }
+  }
+
+  /* ---- which post a picture/video on the page belongs to ----
+   * X rebuilt its page in late 2026: no more data-testid labels or <time> links. What both the old and the new page
+   * have: one <article> per post, its pictures/videos served from pbs.twimg.com, and a "/user/status/<id>/photo/<n>"
+   * link on each picture (in the new page an overlay beside the <img>, in the old one around it). */
+  const STATUS_LINK = /^\/([A-Za-z0-9_]+)\/status\/(\d+)(?:\/(photo|video)\/(\d+))?\/?$/;
+  function linkStatus(a) {
+    try {
+      const m = new URL(a.getAttribute('href'), location.href).pathname.match(STATUS_LINK);
+      return m ? { user: m[1], id: m[2], kind: m[3] || null, n: m[4] ? +m[4] : 0 } : null;
+    } catch (e) {
+      return null;
+    }
+  }
+  // the box a picture/video fills: its highest ancestor no bigger than it (bigger means the surrounding post);
+  // boxless wrappers (display: contents, an inline link) are passed through but never become the box
+  const tiles = new WeakMap();
+  function tileOf(m, stop) {
+    if (tiles.has(m)) return tiles.get(m);
+    const r = m.getBoundingClientRect();
+    let el = m;
+    for (let p = m.parentElement; p && p !== stop; p = p.parentElement) {
+      const q = p.getBoundingClientRect();
+      if (q.width > r.width + 2 || q.height > r.height + 2) break;
+      if (q.width >= 60 && q.height >= 60) el = p;
+    }
+    tiles.set(m, el);
+    return el;
+  }
+  // the photos / videos / GIFs shown in a post, in page order: [{ tile, key, video }]
+  function mediaIn(art) {
+    const out = [];
+    const seen = new Map();
+    for (const m of art.querySelectorAll('img, video')) {
+      const video = m.tagName === 'VIDEO';
+      const key = mediaKeyOf(video ? m.getAttribute('poster') || '' : m.currentSrc || m.getAttribute('src') || '');
+      if (!video && !key) continue; // avatars, emoji, link-card images
+      const r = m.getBoundingClientRect();
+      if (r.width < 60 || r.height < 60) continue;
+      const tile = tileOf(m, art);
+      const had = seen.get(tile); // a video and its poster picture share one box
+      if (had) {
+        had.video = had.video || video || !/^media\//.test(key || '');
+        had.key = had.key || key;
+        continue;
+      }
+      const it = { tile, key, video: video || !/^media\//.test(key), src: video ? null : m.currentSrc || m.getAttribute('src') };
+      seen.set(tile, it);
+      out.push(it);
+    }
+    return out;
+  }
+  // -> { id, user } of the post a media box belongs to (a quoted post's own media is that post's, not the quoting one's)
+  function postOf(it, art) {
+    // 1. the picture's own link
+    let s;
+    for (const a of [it.tile.closest('a[href*="/status/"]'), it.tile.querySelector('a[href*="/status/"]')]) {
+      if (a && (s = linkStatus(a)) && s.kind) return s;
+    }
+    // 2. X's data says which post this picture/video was posted in (videos have no link of their own on the new page)
+    const id = it.key && byMedia.get(it.key);
+    if (id) return { id, user: (tweets.get(id) || {}).user || null };
+    // 3. the nearest post link around it: a quoted post's, or else the post's own
+    for (let p = it.tile.parentElement; p; p = p.parentElement) {
+      for (const a of p.querySelectorAll('a[href*="/status/"]')) if ((s = linkStatus(a))) return s;
+      if (p === art) break;
+    }
+    return null;
+  }
+
+  // Full-size pictures of a post read off the page itself, for when its data was never seen (on the new page a video
+  // only plays from a blob: address, so videos can't be taken this way): { tweet, videos } or null
+  const idTime = (id) => {
+    try {
+      return id.length >= 15 ? Number(BigInt(id) >> 22n) + 1288834974657 : null; // a post id (since late 2010) carries its own time
+    } catch (e) {
+      return null;
+    }
+  };
+  function fromPage(id) {
+    const media = [];
+    const keys = new Set();
+    let user = null;
+    let videos = 0;
+    for (const art of document.querySelectorAll('article')) {
+      if (!art.querySelector(`a[href*="/status/${id}"]`)) continue;
+      for (const it of mediaIn(art)) {
+        const s = postOf(it, art);
+        if (!s || s.id !== id || keys.has(it.key)) continue;
+        keys.add(it.key);
+        user = user || s.user;
+        if (it.video) {
+          videos++;
+          continue;
+        }
+        let fmt = 'jpg';
+        try {
+          fmt = (new URL(it.src, location.href).searchParams.get('format') || (it.src.match(/\.(jpe?g|png|webp)(\?|$)/i) || [])[1] || 'jpg').toLowerCase();
+        } catch (e) {}
+        media.push({ type: 'photo', url: `https://pbs.twimg.com/${it.key}.${fmt}`, variants: [] });
+      }
+    }
+    return media.length || videos ? { tweet: { id, user, created: idTime(id), media, rtOf: null }, videos } : null;
   }
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('message', (e) => {
@@ -80,15 +204,24 @@
     let t = tweets.get(ref.id);
     // a retweet wrapper points at the original: save the original's media
     if (t && t.rtOf && tweets.get(t.rtOf)) t = tweets.get(t.rtOf);
+    let notice = '';
     if (!t || !t.media.length) {
-      try {
-        t = await fetchPublicTweet(ref.id);
-      } catch (e) {
-        throw new Error(`Could not load this post: ${e.message}`);
+      // not in what the page loaded: its pictures as the page shows them, else X's public embed data
+      const page = fromPage(ref.id);
+      if (page && page.tweet.media.length && !page.videos) t = page.tweet;
+      else {
+        try {
+          t = await fetchPublicTweet(ref.id);
+        } catch (e) {
+          if (!page || !page.tweet.media.length) throw new Error(`Could not load this post (${e.message}). Refresh the page and try again.`);
+          t = page.tweet;
+          notice = `its video${page.videos === 1 ? '' : 's'} could not be read - refresh the page and try again`;
+        }
       }
     }
     const post = tweetToPost(t);
     if (!post.files.length) throw new Error('No downloadable media in this post.');
+    if (notice) post.notice = notice;
     return post;
   }
 
@@ -228,15 +361,15 @@
     emptyHint: 'Open a profile to download all its media, or hover a post with a photo/video and click the round button.',
 
     detectTarget(path) {
-      for (const el of path) {
-        if (!(el instanceof Element) || el.tagName !== 'ARTICLE' || el.getAttribute('data-testid') !== 'tweet') continue;
-        const link = el.querySelector('a[href*="/status/"] time');
-        const a = link && link.closest('a');
-        const s = a && statusFromPath(new URL(a.href, location.href).pathname);
-        const media = el.querySelector('[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="videoComponent"]');
-        if (s && media) return { el: media, ref: { id: s.id } };
-      }
-      return null;
+      const art = path.find((el) => el instanceof Element && el.tagName === 'ARTICLE');
+      if (!art) return null;
+      const items = mediaIn(art);
+      if (!items.length) return null;
+      // the picture/video under the pointer; on the post's text, its first one
+      const on = new Set(path);
+      const it = items.find((x) => on.has(x.tile)) || items[0];
+      const s = postOf(it, art);
+      return s ? { el: it.tile, ref: { id: s.id } } : null;
     },
     resolve,
 
@@ -273,6 +406,6 @@
       return ctx;
     },
   };
-  site.__test = { tweetToPost, statusFromPath, profileFromPath, synToken, learn, tweets, timeline, publicPlan, resolve };
+  site.__test = { tweetToPost, statusFromPath, profileFromPath, synToken, learn, tweets, timeline, publicPlan, resolve, mediaKeyOf, fromPage, idTime };
   BD.register(site);
 })(globalThis);
