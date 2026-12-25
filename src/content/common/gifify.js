@@ -28,8 +28,10 @@
     return sawHandler ? false : null;
   }
 
+  // ---- the older way, for a clip clip.js can't read: a <video> that is moved from frame to frame ----
   // Loads the clip once (from a Blob, so no network address or CORS is involved) and reports what we need to decide.
-  function probe(blob) {
+  // listen: play it for a moment (Firefox doesn't let a video in a background tab start, so only when it's needed)
+  function probe(blob, listen) {
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(blob);
       const video = document.createElement('video');
@@ -46,10 +48,12 @@
       video.addEventListener('error', () => fail(new Error('could not read this clip')));
       video.addEventListener('loadedmetadata', async () => {
         try {
-          // a brief muted play lets Chrome's byte-count check (the least reliable of the three) populate
-          await video.play().catch(() => {});
-          await new Promise((r) => setTimeout(r, 250));
-          video.pause();
+          if (listen) {
+            // a brief muted play lets Chrome's byte-count check (the least reliable of the three) populate
+            await video.play().catch(() => {});
+            await new Promise((r) => setTimeout(r, 250));
+            video.pause();
+          }
           clearTimeout(cleanupTimer);
           resolve({ video, url, duration: video.duration, width: video.videoWidth, height: video.videoHeight, audio: hasAudio(video) });
         } catch (e) {
@@ -86,7 +90,12 @@
       });
       ctx.drawImage(video, 0, 0, w, h);
       frames.push(ctx.getImageData(0, 0, w, h).data);
-      await new Promise((r) => setTimeout(r, 0)); // yield so a long clip doesn't freeze the page while encoding
+      // yield so a long clip doesn't freeze the page (not with setTimeout: a background tab gets one a second at most)
+      await new Promise((r) => {
+        const c = new MessageChannel();
+        c.port1.onmessage = r;
+        c.port2.postMessage(0);
+      });
     }
     return { w, h, frames };
   }
@@ -120,37 +129,50 @@
   async function convert(file, opts) {
     const o = Object.assign({ maxSeconds: MAX_SECONDS, maxFrames: 120, maxWidth: 480, fps: 12, maxBytes: MAX_BYTES }, opts);
     if (file.url && (await sizeOf(file.url)) > o.maxBytes) return { status: 'kept', file };
-    let info;
-    let blob;
+    const name = file.name.replace(/\.[A-Za-z0-9]+$/, '') + '.gif';
+    // key: still the same media as the original address, so "already saved from another post" keeps working
+    const key = file.key || (file.url && BD.util.mediaKey(file.url)) || undefined;
+    let error = '';
     // the original address first, then any alternate copies of the same clip (the original is sometimes gone)
     for (const u of [file.url, ...(file.fallbacks || []).map((f) => f.url)]) {
       try {
-        blob = (await BD.fetchBlob(u, { proxy: true })).blob;
-        info = await probe(blob);
-        break;
+        const r = await fromBlob((await BD.fetchBlob(u, { proxy: true })).blob, o);
+        if (r.status === 'kept') return { status: 'kept', file };
+        if (r.status === 'converted') return { status: 'converted', file: { ...file, key, name, blob: r.blob, url: undefined, fallbacks: undefined } };
+        error = r.error;
       } catch (e) {
-        blob = info = null;
+        error = (e && e.message) || String(e);
       }
     }
-    if (!info) return { status: 'failed', file };
+    return { status: 'failed', file, error };
+  }
+  // The bytes of a clip -> { status: 'converted' | 'kept' | 'failed', blob?, error? }
+  async function fromBlob(blob, o) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const info = g.BDClip && g.BDClip.read(bytes);
+    if (info && !isGifLike(info.audio, info.duration, o.maxSeconds)) return { status: 'kept' };
+    // Firefox: the background has the decoder and can take a Blob (Chrome's can do neither: there, right here)
+    let firefox = false;
     try {
-      let audio = null;
+      firefox = (g.browser || g.chrome).runtime.getURL('').startsWith('moz-extension:');
+    } catch (e) {}
+    if (info && firefox) {
+      const r = await BD.send({ type: 'bd:toGif', blob }).catch(() => null);
+      if (r && (r.status === 'converted' || r.status === 'kept')) return r;
+    } else if (info && (await g.BDClip.canDecode(info))) {
       try {
-        audio = mp4HasAudio(await blob.arrayBuffer());
+        return { status: 'converted', blob: await g.BDClip.toGif(bytes, info, o) };
       } catch (e) {}
-      if (audio === null) audio = info.audio; // not an mp4/mov: fall back to what the browser reported
-      if (!isGifLike(audio, info.duration, o.maxSeconds)) return { status: 'kept', file };
-      const count = Math.max(2, Math.min(o.maxFrames, Math.round(info.duration * o.fps)));
-      const { w, h, frames } = await sampleFrames(info.video, count, o.maxWidth);
-      const delayCs = Math.max(2, Math.round((100 * info.duration) / count));
-      const gifBlob = BD.gif.encode({ width: w, height: h, frames: frames.map((rgba) => ({ rgba, delayCs })), loop: true });
-      // key: still the same media as the original address, so "already saved from another post" keeps working
-      const key = file.key || (file.url && BD.util.mediaKey(file.url)) || undefined;
-      return { status: 'converted', file: { ...file, key, name: file.name.replace(/\.[A-Za-z0-9]+$/, '') + '.gif', blob: gifBlob, url: undefined, fallbacks: undefined } };
-    } catch (e) {
-      return { status: 'failed', file };
+    }
+    const known = mp4HasAudio(bytes);
+    const seen = await probe(blob, known === null);
+    try {
+      if (!isGifLike(known === null ? seen.audio : known, seen.duration, o.maxSeconds)) return { status: 'kept' };
+      const count = Math.max(2, Math.min(o.maxFrames, Math.round(seen.duration * o.fps)));
+      const { w, h, frames } = await sampleFrames(seen.video, count, o.maxWidth);
+      return { status: 'converted', blob: BD.gif.encode({ width: w, height: h, frames: frames.map((rgba) => ({ rgba, delayCs: (100 * seen.duration) / count })), loop: true }) };
     } finally {
-      URL.revokeObjectURL(info ? info.url : '');
+      URL.revokeObjectURL(seen.url);
     }
   }
 

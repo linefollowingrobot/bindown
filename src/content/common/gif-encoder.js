@@ -6,7 +6,7 @@
  *   - lzwEncode: the standard variable-width LZW coder GIF uses for each frame's pixel data. */
 (function (g) {
   'use strict';
-  const BD = g.BinDown;
+  const BD = (g.BinDown = g.BinDown || {});
 
   // ---- palette: median-cut over a sample of pixels from across the clip ----
   function medianCut(samples, maxColors) {
@@ -79,121 +79,185 @@
   }
   const lutIndex = (r, g, b) => ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
 
-  // RGBA pixels (from canvas ImageData) -> one palette index per pixel.
-  function toIndices(rgba, lut) {
-    const n = rgba.length / 4;
-    const out = new Uint8Array(n);
-    for (let i = 0; i < n; i++) {
-      const o = i * 4;
-      out[i] = lut[lutIndex(rgba[o], rgba[o + 1], rgba[o + 2])];
-    }
-    return out;
-  }
-
   // ---- LZW (GIF's own variant: codes grow as the table fills, with an explicit clear code to reset it) ----
+  // Bytes are collected in a buffer that grows (a detailed frame is far too long to pass around as arguments).
+  function sink() {
+    let buf = new Uint8Array(1 << 16);
+    let n = 0;
+    const room = (k) => {
+      if (n + k <= buf.length) return;
+      const more = new Uint8Array(Math.max(buf.length * 2, n + k));
+      more.set(buf.subarray(0, n));
+      buf = more;
+    };
+    return {
+      push(...a) {
+        room(a.length);
+        for (const x of a) buf[n++] = x;
+      },
+      bytes(a) {
+        room(a.length);
+        buf.set(a, n);
+        n += a.length;
+      },
+      done: () => buf.subarray(0, n),
+    };
+  }
+  const HASH = 1 << 14; // table slots for (code, next pixel) pairs; at most 4096 are in use
+  const slotKey = new Int32Array(HASH);
+  const slotCode = new Uint16Array(HASH);
+  // indices: one palette index per pixel -> the frame's data blocks (each up to 255 bytes, preceded by its length)
   function lzwEncode(indices, minCodeSize) {
     const clear = 1 << minCodeSize;
     const eoi = clear + 1;
     let codeSize = minCodeSize + 1;
     let next = eoi + 1;
-    let dict = new Map();
-    const resetDict = () => {
-      dict = new Map();
-      for (let i = 0; i < clear; i++) dict.set(String(i), i);
-      next = eoi + 1;
-      codeSize = minCodeSize + 1;
-    };
-    resetDict();
-
-    const bytes = [];
-    let bitBuf = 0,
-      bitCount = 0;
+    slotKey.fill(-1);
+    let raw = new Uint8Array(Math.max(1024, indices.length >> 1));
+    let len = 0;
+    let bitBuf = 0;
+    let bitCount = 0;
     const emit = (code) => {
       bitBuf |= code << bitCount;
       bitCount += codeSize;
       while (bitCount >= 8) {
-        bytes.push(bitBuf & 0xff);
+        if (len === raw.length) {
+          const more = new Uint8Array(raw.length * 2);
+          more.set(raw);
+          raw = more;
+        }
+        raw[len++] = bitBuf & 0xff;
         bitBuf >>= 8;
         bitCount -= 8;
       }
     };
-
     emit(clear);
-    let w = String(indices[0]);
+    let w = indices[0];
     for (let i = 1; i < indices.length; i++) {
       const k = indices[i];
-      const wk = w + ',' + k;
-      if (dict.has(wk)) {
-        w = wk;
-      } else {
-        emit(dict.get(w));
-        if (next < 4096) {
-          dict.set(wk, next++);
-          if (next - 1 === 1 << codeSize && codeSize < 12) codeSize++;
-        } else {
-          emit(clear);
-          resetDict();
-        }
-        w = String(k);
+      const key = (w << 8) | k;
+      let s = ((key * 40503) >>> 6) & (HASH - 1);
+      while (slotKey[s] !== -1 && slotKey[s] !== key) s = (s + 1) & (HASH - 1);
+      if (slotKey[s] === key) {
+        w = slotCode[s];
+        continue;
       }
+      emit(w);
+      if (next < 4096) {
+        slotKey[s] = key;
+        slotCode[s] = next++;
+        if (next - 1 === 1 << codeSize && codeSize < 12) codeSize++;
+      } else {
+        emit(clear);
+        slotKey.fill(-1);
+        next = eoi + 1;
+        codeSize = minCodeSize + 1;
+      }
+      w = k;
     }
-    emit(dict.get(w));
+    emit(w);
     emit(eoi);
-    if (bitCount > 0) bytes.push(bitBuf & 0xff);
-
-    // GIF splits the compressed stream into sub-blocks of at most 255 bytes, each preceded by its own length byte.
-    const out = [];
-    for (let i = 0; i < bytes.length; i += 255) {
-      const chunk = bytes.slice(i, i + 255);
-      out.push(chunk.length, ...chunk);
+    if (bitCount > 0) {
+      codeSize = 8 - bitCount; // fill the last byte up
+      emit(0);
     }
-    out.push(0); // block terminator
+    const out = new Uint8Array(len + Math.ceil(len / 255) + 1); // (ends with a 0: no more blocks)
+    for (let i = 0, o = 0; i < len; i += 255) {
+      const n = Math.min(255, len - i);
+      out[o++] = n;
+      out.set(raw.subarray(i, i + n), o);
+      o += n;
+    }
     return out;
+  }
+
+  /* A GIF written frame by frame: add(rgba, hundredths of a second), then finish() -> Blob (image/gif).
+   * Frames are kept at 5 bits a colour (all the palette lookup uses anyway) until the palette for the whole clip can be
+   * chosen. After the first frame only what changed is stored; the rest is transparent, which makes the file smaller. */
+  function writer({ width, height, loop }) {
+    const kept = []; // { px: Uint16Array, cs }
+    const samples = [];
+    const every = Math.max(1, Math.floor((width * height) / 600)) | 1;
+    function add(rgba, cs) {
+      const px = new Uint16Array(width * height);
+      for (let i = 0, o = 0; i < px.length; i++, o += 4) px[i] = lutIndex(rgba[o], rgba[o + 1], rgba[o + 2]);
+      for (let i = 0; i < px.length; i += every) samples.push([rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]]);
+      kept.push({ px, cs });
+    }
+    function finish() {
+      const some = Math.max(1, Math.floor(samples.length / 6000));
+      const palette = medianCut(some > 1 ? samples.filter((_, i) => i % some === 0) : samples, 255);
+      const none = palette.length; // the index that means "as before"
+      let bits = 2;
+      while (1 << bits < palette.length + 1) bits++;
+      const lut = buildLUT(palette);
+      const out = sink();
+      const u16 = (n) => [n & 0xff, (n >> 8) & 0xff];
+      const str = (s) => out.push(...[...s].map((c) => c.charCodeAt(0)));
+      str('GIF89a');
+      out.push(...u16(width), ...u16(height), 0xf0 | (bits - 1), 0, 0); // global colour table, no sort, size = 2^bits
+      for (let i = 0; i < 1 << bits; i++) out.push(...(palette[i] || [0, 0, 0]));
+      if (loop !== false) {
+        out.push(0x21, 0xff, 0x0b);
+        str('NETSCAPE2.0');
+        out.push(3, 1, 0, 0, 0);
+      }
+      const shown = new Uint8Array(width * height);
+      let clock = 0; // rounding each delay on its own would make the clip run fast or slow
+      let told = 0;
+      for (let f = 0; f < kept.length; f++) {
+        const { px, cs } = kept[f];
+        clock += cs;
+        const delay = Math.max(2, Math.round(clock - told));
+        told += delay;
+        let x0 = 0;
+        let y0 = 0;
+        let x1 = width - 1;
+        let y1 = height - 1;
+        let idx = new Uint8Array(px.length);
+        if (!f) {
+          for (let i = 0; i < px.length; i++) idx[i] = shown[i] = lut[px[i]];
+        } else {
+          (x0 = width), (y0 = height), (x1 = y1 = -1);
+          for (let y = 0, i = 0; y < height; y++)
+            for (let x = 0; x < width; x++, i++) {
+              const c = lut[px[i]];
+              if (c === shown[i]) {
+                idx[i] = none;
+                continue;
+              }
+              idx[i] = shown[i] = c;
+              if (x < x0) x0 = x;
+              if (x > x1) x1 = x;
+              if (y < y0) y0 = y;
+              y1 = y;
+            }
+          if (x1 < 0) x0 = y0 = x1 = y1 = 0; // nothing changed: one transparent pixel
+          const w = x1 - x0 + 1;
+          if (w < width || y1 - y0 + 1 < height) {
+            const part = new Uint8Array(w * (y1 - y0 + 1));
+            for (let y = y0; y <= y1; y++) part.set(idx.subarray(y * width + x0, y * width + x1 + 1), (y - y0) * w);
+            idx = part;
+          }
+        }
+        kept[f] = null;
+        out.push(0x21, 0xf9, 4, 0x04 | (f ? 1 : 0), ...u16(delay), f ? none : 0, 0); // stays on screen; what is transparent shows the frame before
+        out.push(0x2c, ...u16(x0), ...u16(y0), ...u16(x1 - x0 + 1), ...u16(y1 - y0 + 1), 0);
+        out.push(bits);
+        out.bytes(lzwEncode(idx, bits));
+      }
+      out.push(0x3b);
+      return new Blob([out.done()], { type: 'image/gif' });
+    }
+    return { width, height, add, finish };
   }
 
   // frames: [{ rgba: Uint8ClampedArray, delayCs }]. Returns a Blob (image/gif).
   function encode({ width, height, frames, loop }) {
-    // one shared palette for the whole clip, built from a spread of pixels across several frames
-    const samples = [];
-    const step = Math.max(1, Math.floor(frames.length / 6));
-    for (let f = 0; f < frames.length; f += step) {
-      const d = frames[f].rgba;
-      const px = Math.max(1, Math.floor(d.length / 4 / 600)); // ~600 sample pixels per sampled frame
-      for (let i = 0; i < d.length; i += 4 * px) samples.push([d[i], d[i + 1], d[i + 2]]);
-    }
-    const palette = medianCut(samples, 256);
-    while (palette.length < 2) palette.push([0, 0, 0]);
-    let bits = 1;
-    while (1 << bits < palette.length) bits++;
-    const lut = buildLUT(palette);
-
-    const bytes = [];
-    const push = (...a) => bytes.push(...a);
-    const u16 = (n) => [n & 0xff, (n >> 8) & 0xff];
-    const str = (s) => {
-      for (let i = 0; i < s.length; i++) bytes.push(s.charCodeAt(i));
-    };
-
-    str('GIF89a');
-    push(...u16(width), ...u16(height), 0xf0 | (bits - 1), 0, 0); // global colour table, no sort, size = 2^bits
-    for (let i = 0; i < 1 << bits; i++) {
-      const p = palette[i] || [0, 0, 0];
-      push(p[0], p[1], p[2]);
-    }
-    if (loop !== false) {
-      push(0x21, 0xff, 0x0b);
-      str('NETSCAPE2.0');
-      push(3, 1, 0, 0, 0);
-    }
-    for (const f of frames) {
-      push(0x21, 0xf9, 4, 0x04, ...u16(Math.max(2, f.delayCs | 0)), 0, 0); // disposal: restore to background
-      push(0x2c, 0, 0, 0, 0, ...u16(width), ...u16(height), 0);
-      push(bits);
-      push(...lzwEncode(toIndices(f.rgba, lut), bits));
-    }
-    push(0x3b);
-    return new Blob([new Uint8Array(bytes)], { type: 'image/gif' });
+    const w = writer({ width, height, loop });
+    for (const f of frames) w.add(f.rgba, f.delayCs);
+    return w.finish();
   }
 
-  BD.gif = { encode, medianCut, buildLUT, lzwEncode };
+  BD.gif = { encode, writer, medianCut, buildLUT, lzwEncode };
 })(globalThis);

@@ -3,38 +3,53 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
-<title>BinDown - Clean up duplicates</title>
+<title>BinDown - Check my downloads</title>
 <style>
   :root{color-scheme:light dark;--bg:#fff;--fg:#111827;--mut:#6b7280;--line:#e5e7eb;--acc:#0f766e}
   @media (prefers-color-scheme:dark){:root{--bg:#111827;--fg:#f3f4f6;--mut:#9ca3af;--line:#1f2937;--acc:#14b8a6}}
   body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
-  main{max-width:620px;margin:40px auto;padding:0 16px}
+  main{max-width:660px;margin:40px auto;padding:0 16px}
   h1{font-size:18px}
+  h2{font-size:15px;margin:28px 0 6px}
   .mut{color:var(--mut)}
   .bar{height:10px;background:var(--line);border-radius:6px;overflow:hidden;margin:14px 0 8px}
   #fill{height:100%;width:0;background:var(--acc)}
-  #status.bad{color:#dc2626}
+  .bad{color:#dc2626}
   button{padding:9px 16px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer;font-size:14px}
   button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
   button:disabled{opacity:.5;cursor:default}
-  table{border-collapse:collapse;width:100%;margin-top:14px}
-  td{padding:4px 0;border-bottom:1px solid var(--line);word-break:break-word}
-  td+td{text-align:right;white-space:nowrap;padding-left:12px}
-  [hidden]{display:none}
+  table{border-collapse:collapse;width:100%;margin-top:8px}
+  td{padding:4px 0;border-bottom:1px solid var(--line);word-break:break-word;vertical-align:top}
+  td+td{text-align:right;padding-left:12px}
+  .find{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+  .find input{margin-top:4px}
+  .find small{display:block;font-size:13px;color:var(--mut)}
+  [hidden]{display:none!important}
 </style>
 </head>
 <body>
 <main>
-  <h1>Clean up duplicates</h1>
-  <p>Finds pictures and videos that were saved more than once in the same folder. Only exact copies count: every byte is compared, and one copy always stays.</p>
+  <h1>Check my downloads</h1>
+  <p>Looks at every file BinDown saved, by any browser, and finds what is wrong: files saved twice, videos named .gif, downloads that broke off, and short clips that should be GIFs. Nothing is changed until you click Fix.</p>
   <p class="mut" id="how"></p>
-  <p><button id="pick" class="pri">Choose the folder</button> <button id="del" class="pri" hidden></button></p>
+  <p><button id="pick" class="pri">Choose the folder</button> <button id="del" class="pri" hidden></button> <button id="stop" hidden>Stop</button></p>
   <input id="dir" type="file" webkitdirectory hidden>
   <div class="bar" id="bar" hidden><div id="fill"></div></div>
   <div id="status" role="status"></div>
+  <div id="finds"></div>
   <table id="list"></table>
+  <section id="rec" hidden>
+    <h2>Failed downloads</h2>
+    <p id="recSum"></p>
+    <p><button id="again">Try them all again now</button></p>
+    <table id="recList"></table>
+  </section>
 </main>
 <script src="../content/common/same.js"></script>
+<script src="../record.js"></script>
+<script src="../content/common/gif-encoder.js"></script>
+<script src="../content/common/clip.js"></script>
+<script src="../content/common/gif-pool.js"></script>
 <script src="clean.js"></script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-/* Is this the same file? Shared by the background, folder mode and the "Clean up duplicates" page.
+/* Is this the same file? Shared by the background, folder mode and the "Check my downloads" page.
  * Copies are only ever deleted after comparing every byte (sameBytes / findCopies). The short fingerprint (print) is
  * only used to skip a download, never to delete anything. */
 (function (g) {
@@ -90,10 +90,40 @@
   }
   const printOfBlob = async (blob) => print(await blob.slice(0, HEAD).arrayBuffer(), blob.size);
 
+  // What a file really is, from its first bytes: 'gif', 'mp4', 'webm', 'webp', 'jpg', 'png',
+  // 'text' (a web page or an error message), '' (something else)
+  function kind(head) {
+    const b = head instanceof Uint8Array ? head : new Uint8Array(head);
+    const s = (from, to) => String.fromCharCode(...b.subarray(from, to));
+    if (s(0, 4) === 'GIF8') return 'gif';
+    if (s(4, 8) === 'ftyp') return /^(avi[fs]|hei[cfsx]|mif1|msf1)$/.test(s(8, 12)) ? '' : 'mp4';
+    if (s(0, 4) === 'RIFF' && s(8, 12) === 'WEBP') return 'webp';
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg';
+    if (b[0] === 0x89 && s(1, 4) === 'PNG') return 'png';
+    if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return 'webm';
+    return /^(\xef\xbb\xbf)?\s*(<(!doctype|html|head|body|\?xml|error)|\{\s*")/i.test(s(0, 24)) ? 'text' : '';
+  }
+  const MEDIA = /\.(gif|jpe?g|png|webp|mp4|m4v|mov|webm)$/i;
+  const isMedia = (name) => MEDIA.test(String(name));
+  /* The name with the ending that fits, when the ending would keep it from opening: a video called .gif or .jpg, a
+   * picture called .mp4, anything but a GIF called .gif. (Programs sort out .jpg / .png / .webp by themselves.) */
+  function rightName(name, k) {
+    const m = MEDIA.exec(String(name));
+    if (!m || !k || k === 'text') return name;
+    const ext = m[1].toLowerCase();
+    const video = (x) => /^(mp4|m4v|mov|webm)$/.test(x);
+    const wrong = video(ext) !== video(k) || (ext === 'gif' && k !== 'gif');
+    return wrong ? name.slice(0, m.index) + '.' + k : name;
+  }
+
   /* Take a finished download's file off the disk, and make sure it is gone -> true when it is.
    * Firefox calls a download complete a moment before it has written its "came from the internet" mark, and writing that
-   * brings a file deleted too early back, empty. So: wait, delete, and look again until there is nothing left to delete. */
-  async function removeFile(api, id) {
+   * brings a file deleted too early back, empty. So: wait, delete, and look again until there is nothing left to delete;
+   * and, as a busy computer can be later still, once more after one and after four seconds, behind the caller's back.
+   * free(): asked before those late looks: false when something new was saved under that name in the meantime. */
+  const late = new Set();
+  const settled = () => Promise.all([...late]);
+  async function removeFile(api, id, free) {
     let gone = false;
     for (let i = 0; i < 8; i++) {
       await new Promise((r) => setTimeout(r, 50 * (gone ? 1 : i + 1)));
@@ -101,9 +131,24 @@
       if (did) gone = true;
       else if (gone) break; // nothing there any more
     }
-    await api.downloads.erase({ id }).catch(() => {});
+    const forget = () => api.downloads.erase({ id }).catch(() => {});
+    let firefox = false;
+    try {
+      firefox = api.runtime.getURL('').startsWith('moz-extension:');
+    } catch (e) {}
+    if (!firefox) return await forget(), gone;
+    const p = (async () => {
+      for (const ms of [1000, 3000]) {
+        await new Promise((r) => setTimeout(r, ms));
+        if (free && !free()) break;
+        await api.downloads.removeFile(id).catch(() => {});
+      }
+      await forget();
+    })();
+    late.add(p);
+    p.finally(() => late.delete(p));
     return gone;
   }
 
-  g.BDSame = { removeFile, parts, copyNumber, sameBytes, findCopies, emptyLeftovers, print, printOfBlob, HEAD };
+  g.BDSame = { removeFile, settled, parts, copyNumber, sameBytes, findCopies, emptyLeftovers, print, printOfBlob, HEAD, kind, isMedia, rightName };
 })(globalThis);

@@ -152,6 +152,7 @@
     },
 
     resolve,
+    again: (p) => resolve({ kind: 'post', code: p.id }),
 
     context() {
       const p = location.pathname;

@@ -21,7 +21,7 @@ GROUPS = [
     (["*://*.redgifs.com/*"], CORE + ["content/common/redgifs.js", "content/sites/redgifs.js"]),
     (["*://web.whatsapp.com/*"], CORE + ["content/sites/whatsapp.js"]),
     (X_MATCHES, CORE + ["content/sites/twitter-extract.js", "content/sites/twitter.js"]),
-    (["*://bdsmlr.com/*", "*://*.bdsmlr.com/*"], CORE + ["content/common/gif-encoder.js", "content/common/gifify.js", "content/sites/bdsmlr.js"]),
+    (["*://bdsmlr.com/*", "*://*.bdsmlr.com/*"], CORE + ["content/common/gif-encoder.js", "content/common/clip.js", "content/common/gifify.js", "content/sites/bdsmlr.js"]),
 ]
 # api.redgifs.com: RedGIFs API. cdn.syndication.twimg.com / syndication.twitter.com: X's public (login-free) embed data.
 # corsproxy.io / api.codetabs.com: the default free fallback proxies (public endpoints only, never your logged-in requests).
@@ -105,7 +105,7 @@ def manifest(browser):
         "description": "Download pictures and videos from any website, plus reels and whole profiles from Instagram, Facebook, Pinterest, Reddit and more.",
         "icons": icons,
         "action": {"default_title": "BinDown", "default_popup": "popup/popup.html", "default_icon": icons},
-        "permissions": ["downloads", "storage", "unlimitedStorage", "webRequest", "declarativeNetRequestWithHostAccess", "scripting", "contextMenus"],
+        "permissions": ["downloads", "storage", "unlimitedStorage", "webRequest", "declarativeNetRequestWithHostAccess", "scripting", "contextMenus", "alarms"],
         "host_permissions": HOSTS,
         # the extension-owned video player is shown inside the sites' pages (see content/core.js previewVideo)
         "web_accessible_resources": [
@@ -143,7 +143,7 @@ def manifest(browser):
     if browser == "chrome":
         m["background"] = {"service_worker": "background.js"}
     else:
-        m["background"] = {"scripts": ["content/common/same.js", "background.js"]}
+        m["background"] = {"scripts": ["content/common/same.js", "record.js", "content/common/gif-pool.js", "background.js", "repair.js"]}
         m["browser_specific_settings"] = {
             "gecko": {
                 "id": "bindown@bindown.local",

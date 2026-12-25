@@ -23,6 +23,7 @@
   const extOf = (url) => {
     try {
       const u = new URL(url);
+      if (u.searchParams.get('format') === 'mp4') return 'mp4'; // ".../x.gif?format=mp4" is a video
       const m = u.pathname.match(/\.([a-z0-9]{2,4})$/i);
       const e = m ? m[1].toLowerCase() : String(u.searchParams.get('format') || u.searchParams.get('fm') || '').toLowerCase();
       return IMG_EXT.includes(e) || VID_EXT.includes(e) ? e : '';

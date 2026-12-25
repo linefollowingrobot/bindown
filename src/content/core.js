@@ -52,7 +52,7 @@
   // The browser's own wording when this page can't reach BinDown's background - turned into something actionable.
   const LOST_LINK = /could not establish connection|receiving end does not exist|message port closed|message channel closed|extension context invalidated/i;
   function sendOnce(msg) {
-    const long = /^bd:(download|sleep|removeCopies|onDisk)$/.test(msg.type);
+    const long = /^bd:(download|sleep|removeCopies|onDisk|toGif|tracked)$/.test(msg.type);
     const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
     return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
       if (r && r.error) throw new Error(r.error);
@@ -109,7 +109,9 @@
     },
     ext(url, fallback) {
       try {
-        const m = new URL(url).pathname.match(/\.([a-z0-9]{2,4})$/i);
+        const u = new URL(url);
+        if (u.searchParams.get('format') === 'mp4') return '.mp4'; // Reddit: ".../x.gif?format=mp4" is a video, not a GIF
+        const m = u.pathname.match(/\.([a-z0-9]{2,4})$/i);
         const e = m && m[1].toLowerCase();
         if (e && ['jpg', 'jpeg', 'png', 'webp', 'gif', 'mp4', 'mov', 'webm', 'heic'].includes(e)) return '.' + e;
       } catch (e) {}
@@ -173,6 +175,7 @@
     pageDelayMs: 1500,
     redgifsQuality: 'hd', // quality the Download button saves: 'hd' | 'sd' (the preview button lets you choose each time)
     dedupeMedia: true, // bulk jobs: save the same picture/video only once even when several posts (reposts, retweets) contain it
+    autoRepair: true, // try failed downloads again by itself, in the background
     removeCopies: true, // delete byte-for-byte copies from a folder when it is used again
     dedupeSimilar: true, // bulk jobs: skip look-alike pictures (same photo re-compressed/resized); a better copy is still saved
     bdsmlrGifify: true, // bdsmlr: re-encode a short, silent "GIF" that bdsmlr saved as an .mp4 back into a real .gif
@@ -340,18 +343,22 @@
     try {
       asData = !api.runtime.getURL('').startsWith('moz-extension:');
     } catch (e) {}
-    const files = await Promise.all(post.files.map(async (f) => (f.blob ? (asData ? { dataUrl: await blobToDataUrl(f.blob), name: f.name, optional: f.optional, key: f.key, replace: f.replace } : { blob: f.blob, name: f.name, optional: f.optional, key: f.key, replace: f.replace }) : f)));
+    const files = await Promise.all(post.files.map(async (f) => {
+      if (!f.blob) return f;
+      const { name, optional, key, replace, part, redo, was } = f;
+      return { name, optional, key, replace, part, redo, was, ...(asData ? { dataUrl: await blobToDataUrl(f.blob) } : { blob: f.blob }) };
+    }));
     files.forEach((f, i) => !BD.namedById(post, f) && (files[i] = { ...f, named: false }));
     const t = setTimeout(() => BD.setNote(SAVE_HINT), 8000);
     try {
-      const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post), named: ID_SITES.has(post.platform) });
+      const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post), named: ID_SITES.has(post.platform), post: { platform: post.platform, id: post.id, owner: post.owner } });
       if (res.failed && !res.canceled && post.proxyFallback) {
         // direct address unreachable (blocked?) -> fetch through a free proxy, then save the bytes ourselves
         try {
           const loaded = [];
           for (const f of post.files) {
             const r = f.blob ? { blob: f.blob } : await BD.fetchBlob(f.url, { proxy: true });
-            loaded.push({ name: f.name, blob: r.blob, optional: f.optional, replace: f.replace });
+            loaded.push({ name: f.name, blob: r.blob, optional: f.optional, replace: f.replace, redo: f.redo, was: f.was });
           }
           return await BD.saveFiles({ ...post, files: loaded, proxyFallback: false });
         } catch (e) {
@@ -373,11 +380,17 @@
   BD.saveFiles = async (post, opts) => {
     await tidy(post.folder, post.platform);
     const all = post.files;
-    const look = await BD.onDisk(post, all.filter((f) => BD.namedById(post, f)).map((f) => f.name), !(opts && opts.dedupe));
-    const have = (f) => (look.names[f.name] || {}).have;
+    // (redo: what is there under that name is broken or wrong, and is to be replaced)
+    const byId = all.filter((f) => !f.redo && BD.namedById(post, f));
+    const look = await BD.onDisk(post, byId.map((f) => f.name), !(opts && opts.dedupe));
+    // (when a file's own address was refused, it is there under the name of the address that worked: x.mp4 for x.gif)
+    const others = (f) => (f.fallbacks || []).map((x) => x.name).filter((n) => n && n !== f.name);
+    const more = byId.filter((f) => !(look.names[f.name] || {}).have).flatMap(others);
+    const alt = more.length ? (await BD.onDisk(post, more)).names : {};
+    const have = (f) => (look.names[f.name] || {}).have || others(f).some((n) => (alt[n] || {}).have);
     const already = all.filter(have).length;
     if (already && opts && opts.dedupe) await learn(post, all.filter(have));
-    let files = all.filter((f) => !have(f)).map((f) => ((look.names[f.name] || {}).replace ? { ...f, replace: true } : f));
+    let files = all.filter((f) => !have(f)).map((f) => ((look.names[f.name] || {}).replace ? { ...f, replace: true, part: look.names[f.name].part } : f));
     let skipped = 0;
     let imgNames = [];
     let mine = [];
@@ -394,10 +407,10 @@
     try {
       // look-alike pictures (same photo re-compressed / resized): skip them, or save the better copy
       if (opts && opts.similar && BD.phash && files.length) {
-        const replace = new Set(files.filter((f) => f.replace).map((f) => f.name));
+        const replace = new Map(files.filter((f) => f.replace).map((f) => [f.name, f.part]));
         const sim = await BD.phash.filterFiles(files, (u) => BD.fetchBlob(u));
         skipped += sim.skipped;
-        files = sim.files.map((f) => (replace.has(f.name) ? { ...f, replace: true } : f));
+        files = sim.files.map((f) => (replace.has(f.name) ? { ...f, replace: true, part: replace.get(f.name) } : f));
         imgNames = files.filter((f) => f.blob).map((f) => f.name);
       }
       if (!files.length) {
@@ -465,7 +478,7 @@
   // What to tell after a click: "Saved 2 files to ...", "Already downloaded: ..."
   BD.savedText = (res) => {
     const n = (x, word) => `${x} ${word}${x === 1 ? '' : 's'}`;
-    const old = res.copies ? `. This folder has duplicates from before: BinDown's toolbar icon > Clean up duplicates` : '';
+    const old = res.copies ? `. This folder has duplicates from before: BinDown's toolbar icon > Check my downloads` : '';
     if (!res.ok && res.already) return `Already downloaded - ${res.already === 1 ? 'it is' : 'all ' + res.already + ' files are'} in ${res.dir}${old}`;
     return `Saved ${n(res.ok, 'file')} to ${res.dir}` + (res.already ? ` (${res.already} already there)` : '') + (res.failed ? ` (${res.failed} failed)` : '') + old;
   };
@@ -1604,7 +1617,7 @@ textarea.fld{min-height:52px;resize:vertical}
     if (job.note) out.push(h('div', { class: 'mut' }, job.note));
     if (job.copies)
       out.push(
-        h('button', { class: 'act', onclick: () => send({ type: 'bd:openCleaner' }).catch((e) => toast(e.message, true)) }, 'Clean up duplicates', h('small', {}, `At least ${job.copies} duplicate files from before are in this folder`))
+        h('button', { class: 'act', onclick: () => send({ type: 'bd:openCleaner' }).catch((e) => toast(e.message, true)) }, 'Check my downloads', h('small', {}, `At least ${job.copies} duplicate files from before are in this folder`))
       );
     if (job.status === 'finished') out.push(h('div', { class: 'good' }, 'Done.'));
     if (job.status === 'cancelled' && !job.fatal) out.push(h('div', { class: 'mut' }, 'Cancelled. Run again to continue where you left off.'));
@@ -1634,6 +1647,58 @@ textarea.fld{min-height:52px;resize:vertical}
 
   /* ------------------------------------------------------------- registration */
   BD.runBulk = runBulk; // (for tests - the panel's buttons are the normal way in)
+  /* ---- repairing downloads that failed earlier (see repair.js) ----
+   * Addresses of pictures and videos expire, so the background can't fetch every failed file again by itself. A tab of
+   * the site can: it asks the site for the post again, by its id (site.again), and saves just the files that are missing.
+   * Quietly, a few posts at a time, and never while a "Download all" runs in this tab. */
+  let repairing = false;
+  const stemOf = (name) => String(name).replace(/\.[^.]*$/, '').toLowerCase();
+  BD.repairHere = async function () {
+    const jobRuns = () => BD.job && !['finished', 'cancelled', 'error'].includes(BD.job.status);
+    if (repairing || jobRuns() || !site || !BD.alive() || !BD.isCurrent()) return;
+    const help = { ...(site.again ? { [site.platform]: site.again } : {}), ...(BD.redgifs ? { redgifs: (p) => BD.redgifs.resolve(p.id) } : {}) };
+    if (!Object.keys(help).length) return;
+    repairing = true;
+    let fixed = 0;
+    try {
+      for (;;) {
+        const { posts } = await send({ type: 'bd:repairs', platforms: Object.keys(help) });
+        if (!posts || !posts.length) break;
+        for (const p of posts) {
+          if (jobRuns() || !BD.alive()) return;
+          const failed = (names, e) => send({ type: 'bd:repairFailed', folder: p.folder, names, error: (e && e.message) || String(e), final: !!e && (e.status === 404 || e.status === 410 || e.gone === true) });
+          try {
+            const post = await help[p.platform](p);
+            const all = [...post.files, ...(post.variants || [])];
+            const files = [];
+            const missing = [];
+            for (const name of p.names) {
+              // the same name, or the same with another ending (a clip that is a GIF now, a GIF only there as a video)
+              const f = all.find((x) => x.name === name) || all.find((x) => stemOf(x.name) === stemOf(name));
+              if (f) files.push({ ...f, label: undefined, optional: undefined, redo: true, was: name });
+              else missing.push(name);
+            }
+            if (missing.length) await failed(missing, Object.assign(new Error('the post no longer has this file'), { gone: true }));
+            if (files.length) {
+              const res = await BD.saveFiles({ ...post, folder: p.folder, files, variants: undefined, record: p.record || undefined });
+              if (res.canceled || res.stop) return;
+              fixed += res.ok;
+            }
+          } catch (e) {
+            await failed(p.names, e);
+            if (e && (e.status === 429 || e.status === 401 || e.status === 403)) return; // the site wants a rest, or a login
+          }
+          await U.sleep(1500 + U.jitter(0, 1000));
+        }
+      }
+    } catch (e) {
+      /* the next round tries again */
+    } finally {
+      repairing = false;
+      if (fixed) toast(`BinDown repaired ${fixed} file${fixed === 1 ? '' : 's'} that had failed earlier`);
+    }
+  };
+
   BD.register = function (s) {
     BD.sites[s.platform] = s;
     if (typeof document === 'undefined') return; // unit tests
@@ -1646,6 +1711,9 @@ textarea.fld{min-height:52px;resize:vertical}
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
     else init();
+    if (g.__BD_TEST) return;
+    setTimeout(BD.repairHere, 5000);
+    setInterval(BD.repairHere, 5 * 60000);
   };
 
   // helper for sites: biggest <img>/<video> under the cursor

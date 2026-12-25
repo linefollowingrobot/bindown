@@ -50,7 +50,9 @@ globalThis.chrome = {
 };
 </script>
 <script src="../src/content/common/same.js"></script>
+<script src="../src/record.js"></script>
 <script src="../src/background.js"></script>
+<script src="../src/repair.js"></script>
 <script>
 const out = document.getElementById('out');
 const results = [];
@@ -152,6 +154,70 @@ function eq(name, a, b) {
   eq('cleanup, any website: also has to come from the same address', [t.removed, disk('s')], [1, ['image (1).jpg', 'image.jpg']]);
   stored.settings = { removeCopies: false }; old('tidy', 'A (3).jpg', 10); t = await removeKnownCopies({ folder: 'tidy', named: true }); delete stored.settings;
   eq('cleanup switched off in the settings: nothing is deleted', t.removed, 0);
+
+  // ---- the record of every file, and trying again what failed ----
+  {
+    await BDRecord.clear();
+    const PIC = 'GIF89a-a-real-gif', CLIP = '\0\0\0\x18ftypmp42-a-video', PAGE = '<!doctype html><title>Log in</title>';
+    const rd = (name, url, more) => handleDownload({ folder: 'reddit/pics', named: true, files: [{ name, url, once: true, ...more }], record: { platform: 'reddit', owner: 'reddit', id: 'r_pics/' + name.split('_')[0] }, post: { platform: 'reddit', id: name.split('_')[0], owner: 'pics' } });
+    const rowOf = async (name) => (await BDRecord.get(['BinDown/reddit/pics/' + name]))[0];
+    const st = async (name) => ((await rowOf(name)) || {}).state;
+
+    onlineFiles['https://r/1'] = PIC; onlineFiles['https://r/2'] = CLIP; onlineFiles['https://r/3'] = PAGE;
+    r = await rd('aaaa1_T.gif', 'https://r/1');
+    eq('record: a saved file is noted, with its site and post', [r.ok, await st('aaaa1_T.gif'), (await rowOf('aaaa1_T.gif')).post], [1, 'ok', 'reddit|aaaa1']);
+    r = await rd('aaaa2_T.gif', 'https://r/2');
+    eq('a video sent under a .gif name is saved as .mp4, so that it opens', [r.ok, disk('pics'), (await rowOf('aaaa2_T.gif')).as], [1, ['aaaa1_T.gif', 'aaaa2_T.mp4'], 'aaaa2_T.mp4']);
+    eq('...and the folder check knows it under both names', (await onDisk({ folder: 'reddit/pics', names: ['aaaa2_T.gif'], fresh: true })).names['aaaa2_T.gif'], { have: true });
+    attempts.length = 0; r = await rd('aaaa3_T.gif', 'https://r/3');
+    eq('a web page instead of the picture is not saved as a picture: the site is to be asked again', [r.ok, r.failed, attempts.length, await st('aaaa3_T.gif')], [0, 1, 0, 'ask']);
+
+    outcomes['https://r/net'] = ['NETWORK_FAILED', 'ok'];
+    r = await rd('aaaa4_T.gif', 'https://r/net');
+    const waits = Math.round(((await rowOf('aaaa4_T.gif')).next - Date.now()) / 60000);
+    eq('a lost connection: tried again in 5 minutes, not before', [r.failed, await st('aaaa4_T.gif'), waits, (await checkNow()).tried], [1, 'retry', 5, 0]);
+    await BDRecord.put([{ ...(await rowOf('aaaa4_T.gif')), next: 0 }]);
+    stored.settings = { autoRepair: false }; const off = await checkNow(); delete stored.settings;
+    eq('switched off in the settings: nothing is tried again', [off.tried, await st('aaaa4_T.gif')], [0, 'retry']);
+    eq('when it is due it is saved, and off the list', [await checkNow(), await st('aaaa4_T.gif'), disk('pics').includes('aaaa4_T.gif')], [{ tried: 1, saved: 1 }, 'ok', true]);
+    let row = { url: 'https://r/x', id: 'x', platform: 'reddit', tries: 0 }, steps = [];
+    for (let i = 0; i < 7; i++) steps.push((row = afterFailure(row, 'NETWORK_FAILED')).state);
+    eq('one address is tried six times, then the site is asked', steps, ['retry', 'retry', 'retry', 'retry', 'retry', 'retry', 'ask']);
+    eq('a file of a website that cannot be asked is given up when its address is dead', afterFailure({ url: 'https://w/x', id: '', platform: '' }, 'SERVER_BAD_CONTENT').state, 'gone');
+
+    outcomes['https://r/stop'] = ['USER_CANCELED'];
+    await rd('aaaa5_T.gif', 'https://r/stop');
+    eq('a download you stopped yourself is not a failure', await st('aaaa5_T.gif'), undefined);
+
+    await BDRecord.put([{ ...(await rowOf('aaaa1_T.gif')), path: 'bindown/reddit/pics/aaaa6_t.gif', name: 'aaaa6_T.gif', state: 'busy', run: 'an earlier start of the browser', url: 'https://r/6', id: 'aaaa6', post: 'reddit|aaaa6' }]);
+    onlineFiles['https://r/6'] = PIC + '6';
+    eq('the browser was closed in the middle of a download: finished at the next check', [(await checkNow()).saved, await st('aaaa6_T.gif'), disk('pics').includes('aaaa6_T.gif')], [1, 'ok', true]);
+
+    const asked = await repairsFor({ platforms: ['reddit'] });
+    eq('a Reddit tab is told which files to ask for; a second tab is not told the same', [asked.posts.map((p) => [p.id, p.folder, p.names]), (await repairsFor({ platforms: ['reddit'] })).posts.length, (await repairsFor({ platforms: ['instagram'] })).posts.length], [[['aaaa3', 'reddit/pics', ['aaaa3_T.gif']]], 0, 0]);
+    steps = [];
+    for (let i = 0; i < 4; i++) { await repairFailed({ folder: 'reddit/pics', names: ['aaaa3_T.gif'], error: 'HTTP 500' }); steps.push(await st('aaaa3_T.gif')); }
+    eq('a site that keeps refusing is asked four times, then the file is given up, with the reason', [steps, (await rowOf('aaaa3_T.gif')).error], [['ask', 'ask', 'ask', 'gone'], 'HTTP 500']);
+    await BDRecord.put([{ ...(await rowOf('aaaa3_T.gif')), state: 'ask', asks: 0 }]); await repairFailed({ folder: 'reddit/pics', names: ['aaaa3_T.gif'], error: 'HTTP 404', final: true });
+    eq('a post that is gone is given up at once', await st('aaaa3_T.gif'), 'gone');
+
+    // the bad old file (a video called .gif) is replaced; if only the video exists, that takes its place
+    const bad = (name) => (items[++nid] = { id: nid, state: 'complete', exists: true, fileSize: 9, url: 'u', filename: `C:\\Users\\me\\Downloads\\BinDown\\reddit\\pics\\${name}` });
+    bad('bbbb1_T.gif'); bad('bbbb2_T.gif'); onlineFiles['https://r/b1'] = PIC + 'b1'; onlineFiles['https://r/b2'] = CLIP + 'b2';
+    await rd('bbbb1_T.gif', 'https://r/b1', { redo: true, was: 'bbbb1_T.gif' }); await rd('bbbb2_T.gif', 'https://r/b2', { redo: true, was: 'bbbb2_T.gif' });
+    eq('repair: written over the bad file, no "(1)" copy; or saved as .mp4 and the bad .gif taken away', disk('pics').filter((n) => /^bbbb/.test(n)), ['bbbb1_T.gif', 'bbbb2_T.mp4']);
+
+    // no record yet: the browser's own list of downloads
+    await BDRecord.clear();
+    const h = (path, more) => (items[++nid] = { id: nid, state: 'complete', exists: true, fileSize: 9, url: 'https://h/' + nid, filename: 'C:\\Users\\me\\Downloads\\' + path, ...more });
+    h('BinDown\\reddit\\old\\cccc1_T.jpg'); h('BinDown\\reddit\\old\\cccc2_T.jpg', { state: 'interrupted', error: 'NETWORK_FAILED', exists: false }); h('BinDown\\reddit\\old\\cccc3_T.jpg', { state: 'interrupted', error: 'USER_CANCELED', exists: false });
+    h('BinDown\\reddit\\old\\cccc4_T.jpg', { state: 'interrupted', error: 'FILE_FAILED', exists: false }); h('BinDown\\reddit\\old\\cccc4_T (1).jpg'); h('Other\\file.jpg');
+    await readBrowserHistory();
+    const olds = {}; for (const s of ['ok', 'retry', 'ask', 'gone']) for (const x of await BDRecord.list(s)) if (x.folder === 'reddit/old') olds[x.name] = s;
+    eq('without a record, the download history fills it: what failed is tried again, what you stopped or got later is not', olds, { 'cccc1_T.jpg': 'ok', 'cccc4_T.jpg': 'ok', 'cccc2_T.jpg': 'retry' });
+    eq('files outside the BinDown folder are none of its business', (await BDRecord.get(['Other/file.jpg']))[0], undefined);
+    await BDRecord.clear();
+  }
 
   // the background keeps itself awake while a download is pending (Chrome would otherwise stop it mid-download)
   eq('keeps awake only while work is pending', [(workStarted(), busy), (workEnded(), busy), (workEnded(), busy)], [1, 0, 0]);

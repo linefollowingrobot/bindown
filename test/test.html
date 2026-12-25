@@ -52,6 +52,7 @@ globalThis.chrome = {
 <script src="../src/content/sites/redgifs.js"></script>
 <script src="../src/content/phash.js"></script>
 <script src="../src/content/common/gif-encoder.js"></script>
+<script src="../src/content/common/clip.js"></script>
 <script src="../src/content/common/gifify.js"></script>
 <script src="../src/content/sites/bdsmlr.js"></script>
 <script>
@@ -1121,6 +1122,81 @@ setTimeout(async () => {
     await new Promise((r) => setTimeout(r, 1100)); // core's own once-a-second check
     eq('another copy: once replaced, this copy removes its own per-picture buttons and its floating button/panel', [hadButtons, BM.tracked.size, !!document.getElementById('bindown-bdsmlr-overlay'), !!document.querySelector('#bindown-root[data-instance="' + BD.instance + '"]')], [true, 0, false, false]);
     keep.remove();
+  }
+  // ---- Reddit GIFs that were really videos ----
+  {
+    const RD = BD.sites.reddit.__test, meta = (s) => ({ status: 'valid', e: 'AnimatedImage', s });
+    const gal = RD.filesFromData({ id: 'gg1', title: 'G', subreddit: 'pics', is_gallery: true, gallery_data: { items: [{ media_id: 'a' }, { media_id: 'b' }] }, media_metadata: {
+      a: meta({ gif: 'https://i.redd.it/a.gif', mp4: 'https://preview.redd.it/a.gif?width=640&amp;format=mp4&amp;s=1' }), b: meta({ mp4: 'https://preview.redd.it/b.gif?format=mp4&amp;s=2' }) } }).files;
+    eq('Reddit gallery: the real GIF, with the video only as a stand-in, called .mp4', [gal[0].url, /\.gif$/.test(gal[0].name), gal[0].fallbacks.map((f) => [f.url, /\.mp4$/.test(f.name)])], ['https://i.redd.it/a.gif', true, [['https://preview.redd.it/a.gif?width=640&format=mp4&s=1', true]]]);
+    eq('Reddit gallery: where there is only the video, it is called .mp4', [gal[1].url, /\.mp4$/.test(gal[1].name)], ['https://preview.redd.it/b.gif?format=mp4&s=2', true]);
+    eq('file ending: from what is sent, not from what the address looks like', ['https://preview.redd.it/x.gif?format=mp4&s=1', 'https://i.redd.it/x.gif'].map((u) => BD.util.ext(u).replace(/^\./, '')), ['mp4', 'gif']);
+    const S = BDSame, bytes = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+    eq('what a file really is, from its first bytes', ['GIF89a', '\0\0\0\x18ftypmp42', 'RIFF\0\0\0\0WEBPVP8 ', '\xff\xd8\xff\xe0', '\x89PNG\r\n\x1a\n', '\x1a\x45\xdf\xa3', '<!DOCTYPE html>', '{"error":1}', 'abc'].map((s) => S.kind(bytes(s.padEnd(16, ' ')))), ['gif', 'mp4', 'webp', 'jpg', 'png', 'webm', 'text', 'text', '']);
+    eq('the right ending: changed only when it is wrong', [S.rightName('a.gif', 'mp4'), S.rightName('a.gif', 'webp'), S.rightName('a.gif', 'gif'), S.rightName('a.jpeg', 'jpg'), S.rightName('a.mov', 'mp4'), S.rightName('a.gif', ''), S.rightName('a.gif', 'text'), S.rightName('notes.txt', 'mp4')], ['a.mp4', 'a.webp', 'a.gif', 'a.jpeg', 'a.mov', 'a.gif', 'a.gif', 'notes.txt']);
+  }
+
+  // ---- a tab of the site repairs what the background couldn't ----
+  {
+    const real = chrome.runtime.sendMessage, S = BD.sites.bdsmlr, again = S.again, sent = [];
+    let left = [{ platform: 'bdsmlr', id: '900000901', owner: 'blog', folder: 'bdsmlr/blog', names: ['900000901_a.gif', '900000901_zz.jpg'] }, { platform: 'bdsmlr', id: '900000902', owner: 'blog', folder: 'bdsmlr/blog', names: ['900000902_b.jpg'] }];
+    chrome.runtime.sendMessage = async (m) => {
+      if (m.type === 'bd:repairs') return { posts: left.splice(0) };
+      if (m.type === 'bd:repairFailed' || (m.type === 'bd:download' && m.folder === 'bdsmlr/blog')) sent.push(m);
+      return real(m);
+    };
+    S.again = async (p) => {
+      if (p.id === '900000902') throw Object.assign(new Error('HTTP 404'), { status: 404 });
+      return { platform: 'bdsmlr', owner: 'blog', id: p.id, folder: 'elsewhere', files: [{ url: 'https://ocdn.bdsmlr.com/new-a.mp4?e=9', name: '900000901_a.mp4' }, { url: 'https://ocdn.bdsmlr.com/new-c.jpg?e=9', name: '900000901_c.jpg' }] };
+    };
+    const owner = document.documentElement.dataset.bindown;
+    document.documentElement.dataset.bindown = 'a-newer-copy';
+    await BD.repairHere();
+    eq('repair by a tab: left to the newer copy of BinDown when there is one', [sent.length, left.length], [0, 2]);
+    document.documentElement.dataset.bindown = BD.instance;
+    BD.register(S); // (an earlier test put a site of its own in its place)
+    await BD.repairHere();
+    document.documentElement.dataset.bindown = owner;
+    chrome.runtime.sendMessage = real; S.again = again;
+    const dl = sent.filter((m) => m.type === 'bd:download').flatMap((m) => m.files.map((f) => [m.folder, f.url, f.redo, f.was]));
+    eq('repair by a tab: only the missing file, from its new address, into its old folder', dl, [['bdsmlr/blog', 'https://ocdn.bdsmlr.com/new-a.mp4?e=9', true, '900000901_a.gif']]);
+    eq('repair by a tab: what the post no longer has, and a post that is gone, are reported as final', sent.filter((m) => m.type === 'bd:repairFailed').map((m) => [m.names, m.final]), [[['900000901_zz.jpg'], true], [['900000902_b.jpg'], true]]);
+  }
+
+  // ---- short clips become GIFs without being played ----
+  {
+    const cfg = { codec: 'avc1.42001f', width: 64, height: 48, bitrate: 300000, framerate: 10, avc: { format: 'avc' } };
+    const can = typeof VideoEncoder === 'function' && (await VideoEncoder.isConfigSupported(cfg).catch(() => ({}))).supported;
+    eq('GIF maker: this browser can make the test clip', !!can, true);
+    if (can) {
+      // a plain .mp4 of 10 frames a second: frame k is one grey, 20 x (k + 1)
+      const N = 12, out = []; let avcC = null;
+      const enc = new VideoEncoder({ output: (c, m) => { if (m && m.decoderConfig) avcC = new Uint8Array(m.decoderConfig.description); const b = new Uint8Array(c.byteLength); c.copyTo(b); out.push(b); }, error: (e) => { throw e; } });
+      enc.configure(cfg);
+      const cv = new OffscreenCanvas(64, 48), cx = cv.getContext('2d');
+      for (let k = 0; k < N; k++) { cx.fillStyle = `rgb(${20 * (k + 1)},${20 * (k + 1)},${20 * (k + 1)})`; cx.fillRect(0, 0, 64, 48); const f = new VideoFrame(cv, { timestamp: k * 100000 }); enc.encode(f, { keyFrame: k === 0 }); f.close(); }
+      await enc.flush();
+      const cat = (...a) => { const r = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let o = 0; for (const x of a) r.set(x, o), (o += x.length); return r; };
+      const n32 = (...a) => { const d = new DataView(new ArrayBuffer(a.length * 4)); a.forEach((x, i) => d.setInt32(i * 4, x)); return new Uint8Array(d.buffer); };
+      const str = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
+      const box = (t, ...a) => { const c = cat(...a); return cat(n32(c.length + 8), str(t), c); };
+      const unit = [65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824], ftyp = box('ftyp', str('mp42'), n32(0), str('mp42isom'));
+      const trak = (kind, stbl) => box('trak', box('tkhd', n32(0, 0, 0, 1, 0, 1200, 0, 0, 0, 0, ...unit, 64 * 65536, 48 * 65536)), box('mdia', box('mdhd', n32(0, 0, 0, 1000, 1200, 0)), box('hdlr', n32(0, 0), str(kind), n32(0, 0, 0)), box('minf', stbl)));
+      const avc1 = box('avc1', new Uint8Array(24), new Uint8Array([0, 64, 0, 48]), new Uint8Array(50), box('avcC', avcC));
+      const file = (sound) => {
+        const moov = (at) => box('moov', trak('vide', box('stbl', box('stsd', n32(0, 1), avc1), box('stts', n32(0, 1, N, 100)), box('stss', n32(0, 1, 1)), box('stsc', n32(0, 1, 1, N, 1)), box('stsz', n32(0, 0, N, ...out.map((b) => b.length))), box('stco', n32(0, 1, at)))), ...(sound ? [trak('soun', box('stbl'))] : []));
+        return cat(ftyp, moov(ftyp.length + moov(0).length + 8), box('mdat', ...out));
+      };
+      const mp4 = file(false), info = BDClip.read(mp4), quick = await BDClip.peek(new Blob([mp4]));
+      eq('GIF maker: reads length, size and sound from the file itself', [info.duration, info.w, info.h, info.audio, info.samples.length, quick.duration, quick.audio, BDClip.read(file(true)).audio], [1.2, 64, 48, false, N, 1.2, false, true]);
+      eq('GIF maker: anything else is turned down, not guessed at', [BDClip.read(str('GIF89a and then some')), BDClip.read(new Uint8Array(0)), BDClip.read(mp4.slice(0, mp4.length - 200)).samples.length], [null, null, 0]);
+      const gif = await BDClip.toGif(mp4, info), dec = new ImageDecoder({ data: await gif.arrayBuffer(), type: 'image/gif' });
+      await dec.tracks.ready; await dec.completed;
+      const count = dec.tracks.selectedTrack.frameCount, greys = []; let long = 0;
+      for (let k = 0; k < count; k++) { const f = (await dec.decode({ frameIndex: k })).image; cx.drawImage(f, 0, 0); greys.push(cx.getImageData(30, 20, 1, 1).data[1]); long += f.duration / 1e6; f.close(); }
+      eq('GIF maker: every frame is there, in order, the last one too', [count, greys.every((x, k) => Math.abs(x - 20 * (k + 1)) <= 12)], [N, true]);
+      eq('GIF maker: it lasts as long as the clip', Math.abs(long - 1.2) < 0.05, true);
+    }
   }
   window.__newFeaturesDone = true;
 })().catch((e) => { results.push(false); window.__newFeaturesDone = true; document.getElementById('out').insertAdjacentHTML('beforeend', '<div class="bad">FAIL new-features block threw: ' + e.stack + '</div>'); });

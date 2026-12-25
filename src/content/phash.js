@@ -85,7 +85,7 @@
     let skipped = 0;
     let upgraded = 0;
     for (const f of files) {
-      if (!isImageFile(f) || f.optional) {
+      if (!isImageFile(f) || f.optional || f.clip) {
         out.push(f);
         continue;
       }

@@ -414,6 +414,10 @@
       return s ? { el: it.tile, ref: { id: s.id } } : null;
     },
     resolve,
+    again: async (p) => {
+      const t = tweets.get(p.id);
+      return tweetToPost(t && t.media.length ? t : await fetchPublicTweet(p.id));
+    },
 
     context() {
       const ctx = {};

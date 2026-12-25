@@ -171,6 +171,7 @@
       return media ? { el: media, ref: { id } } : null;
     },
     resolve,
+    again: (p) => resolve({ id: p.id }),
     context() {
       const ctx = {};
       const id = idFromHref(location.pathname);

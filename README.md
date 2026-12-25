@@ -60,15 +60,28 @@ Downloading from YouTube is against its terms (use it for your own or permitted 
 
 ## No repeats, and cleaning up old ones
 
-- **Already in the folder:** before every save, a single click included, BinDown looks at what is really in the folder. A file that is there is not downloaded again and the message says *Already downloaded*. It doesn't matter which browser saved it, or whether BinDown's own list was cleared. A file you deleted can be downloaded again, and a broken-off one is replaced. (Firefox can only tell by the `.part` file beside it. An empty file without one counts as there until *Clean up duplicates* removes it.)
+- **Already in the folder:** before every save, a single click included, BinDown looks at what is really in the folder. A file that is there is not downloaded again and the message says *Already downloaded*. It doesn't matter which browser saved it, or whether BinDown's own list was cleared. A file you deleted can be downloaded again, and a broken-off one is replaced. (Firefox can only tell by the `.part` file beside it. An empty file without one counts as there until *Check my downloads* repairs it.)
 - **Any website:** names there come from the page's title, so the same name can be another picture. What is already saved is recognised by its content (its size and first 64 KB) instead, but only if this browser saved it with this version or later; a different picture is saved with a number, e.g. `name (1).jpg`.
 - **Reposts and retweets:** "Download all" (Reddit, X, Pinterest, RedGIFs) saves the same picture or video only once, even when many posts contain it. It recognises the media itself (the site's media id, or the content), remembers across runs, and still marks the repeat post as done. Toggle it, or clear the memory, in the toolbar popup.
 - **Copies from earlier runs** are deleted by themselves when a folder is used again. Switch this off in the popup (*When a folder is used again, delete exact copies in it*). How much it can do depends on the browser:
   - Chrome with a chosen folder: every copy in that folder, after comparing every byte.
   - Chrome saving to Downloads: copies that are in Chrome's own download history.
   - Firefox: only what was saved since Firefox started. For older ones use the button below.
-- **Clean up duplicates** (toolbar icon): choose the BinDown folder in your Downloads. It lists how many exact copies there are in all its folders, and deletes them after you click *Delete*. Firefox asks whether to "upload" the folder; that is only its wording for reading it, and nothing leaves your computer.
+- **Check my downloads** (toolbar icon) does it for all folders at once, whichever browser saved the files; see the next section.
 - Only copies in the **same folder** with exactly the same bytes are deleted; one always stays. A copy with another size or quality is kept. Deleted copies do not go to the Recycle Bin.
+
+## Failed downloads: the record, retries and repairs
+
+- **The record:** BinDown keeps a list of every file it saves and how that went, in the browser's own database (nothing is sent anywhere). It survives closing the browser. Each browser has its own. The first time, it is filled from the browser's download history: Chrome keeps all of it, Firefox shows an extension only what was downloaded since Firefox started.
+- **In the background**, a minute after the browser starts and then every 15 minutes, what was cut off or failed is tried again: after 5 minutes, then 10, 20 and so on, six times. Switch it off in the popup (*Try failed downloads again by itself*). What you cancelled or deleted yourself is not brought back.
+- **Dead addresses:** the addresses of Instagram, bdsmlr and other files expire. A new one can only come from the site, so those files wait until you have a page of that site open (logged in, if it needs that); BinDown then fetches them there, a few posts at a time. This works for Instagram, X, Reddit, Pinterest, bdsmlr and RedGIFs, not for Facebook, WhatsApp and ordinary websites. After four refusals, or when the post is gone, the file is given up and listed with the reason.
+- **Check my downloads** (toolbar icon) is for what is already on your disk. Choose the BinDown folder in your Downloads (Firefox asks whether to "upload" it; that is only its wording for reading it, and nothing leaves your computer). It reads every file, notes it in the record, and lists what is wrong. Nothing changes until you tick what you want and click *Fix*:
+  - exact copies: deleted;
+  - videos named `.gif`, and other wrong endings: the real GIF is fetched from the site in a tab BinDown opens; where there is none, the file gets the ending that fits;
+  - empty files and error pages saved as pictures: downloaded again; deleted if the site no longer has them;
+  - short silent bdsmlr videos: made into GIFs on your computer, and the `.mp4` deleted once its GIF is saved (or kept, if you tick that). Not ticked at first, because GIFs take several times the space of the video; the page says how much. You can stop and go on later.
+- If the site limits how much you may ask, the rest waits and is done while you use the site.
+- **File names tell the truth:** each file's first bytes are looked at before it is saved, so a video sent under a `.gif` address (Reddit galleries do that) is saved as `.mp4` and opens in Windows. The real GIF is taken whenever the site has it.
 
 ## X (Twitter)
 
@@ -120,10 +133,13 @@ Toolbar icon -> **Open the RedGIFs link downloader**: paste a link, preview, sav
 
 ```
 src/background.js        downloads queue, "already downloaded" store, cross-origin fetch
+src/record.js            the record: one row for every file, in the browser's database
+src/repair.js            keeps the record, tries failed downloads again in the background
 src/content/core.js      hover button, panel UI, progress, bulk runner
-src/content/common/same.js  finds files with the same content, deletes a download for good
+src/content/common/same.js  finds files with the same content, tells what a file really is, deletes a download for good
+src/content/common/clip.js  short silent .mp4 -> GIF (gif-encoder.js writes it, gif-worker.js / gif-pool.js run it aside)
 src/content/sites/*.js   one file per site (detectTarget / resolve / context)
-src/clean/               the "Clean up duplicates" page
+src/clean/               the "Check my downloads" page
 src/popup/               settings + history
 scripts/build.py         makes dist/chrome and dist/firefox (the only difference is the manifest background + gecko id)
 test/test.html           open via any static server; runs the parser and bulk-runner checks

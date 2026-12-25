@@ -808,6 +808,12 @@
       if (!host) return null;
       return { el: media, ref: { el: host } };
     },
+    again: async (p) => {
+      const j = await apiCall('get-post-detail', { post_id: Number(p.id) }, 2);
+      const post = j && j.post && postFromApi(j.post, p.owner);
+      if (!post) throw Object.assign(new Error('bdsmlr no longer has this post'), { gone: true });
+      return withGifConversion(post);
+    },
     resolve: async (ref) => withGifConversionCapped(await postFromHost(ref.el, blogFromLocation(location.hostname, location.pathname)), CLICK_GIF_LIMIT_MS),
     context() {
       const s = location.hostname.replace(/^www\./, '') === 'bdsmlr.com' && searchFromLocation(location.pathname, location.search);

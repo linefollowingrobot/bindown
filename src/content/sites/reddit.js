@@ -49,8 +49,14 @@
       d.gallery_data.items.forEach((it, i) => {
         const md = d.media_metadata[it.media_id];
         if (!md || md.status === 'failed' || !md.s) return;
-        const url = U.decodeEntities(md.s.mp4 || md.s.gif || md.s.u || '');
-        if (url) files.push({ url, name: `${stem}_${i + 1}${U.ext(url, '.jpg')}` });
+        const url = U.decodeEntities(md.s.gif || md.s.mp4 || md.s.u || '');
+        if (!url) return;
+        const file = { url, name: `${stem}_${i + 1}${U.ext(url, '.jpg')}` };
+        // a GIF: Reddit's MP4 version of it only when the GIF itself can't be had. Clips can start with the same
+        // picture, so one is never skipped for looking like another (that check only sees the first frame).
+        if (md.s.gif) file.clip = true;
+        if (md.s.gif && md.s.mp4) file.fallbacks = [{ url: U.decodeEntities(md.s.mp4), name: `${stem}_${i + 1}.mp4` }];
+        files.push(file);
       });
       return { ...base, files };
     }
@@ -322,6 +328,7 @@
       return null;
     },
     resolve,
+    again: (p) => resolve({ permalink: `/comments/${p.id}/` }),
     context() {
       const p = permalinkFromUrl();
       const d = pageDefaults();

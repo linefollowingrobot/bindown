@@ -72,7 +72,7 @@
       );
     return listings.get(k);
   };
-  // -> 'saved' | 'already' (the folder already has it: by name, or - whatever its name - by every byte of it)
+  // -> { was: 'saved' | 'already', name } (already: the folder has it, by name, or - whatever its name - by every byte of it)
   async function writeOne(dir, f, folder, named) {
     let body = null;
     let fileName = f.name;
@@ -83,7 +83,8 @@
         const res = await fetch(alt.url, { credentials: 'omit' });
         if (res.ok) {
           body = res.body;
-          fileName = alt.name || f.name;
+          // a video called .gif gets the ending that fits
+          fileName = Same.rightName(alt.name || f.name, { 'video/mp4': 'mp4', 'video/webm': 'webm', 'image/gif': 'gif' }[(res.headers.get('content-type') || '').split(';')[0]]);
           break;
         }
         status = status || res.status;
@@ -93,12 +94,12 @@
     }
     const plain = U.clean(fileName);
     const there = await fileIn(dir, plain);
-    if (named && there && there.size) {
+    if (named && there && there.size && !f.redo) {
       if (body) body.cancel().catch(() => {});
-      return 'already';
+      return { was: 'already', name: plain };
     }
     // (an empty file is what a broken-off download left: it is replaced)
-    const name = there && !there.size ? plain : await uniqueName(dir, plain);
+    const name = there && (!there.size || f.redo) ? plain : await uniqueName(dir, plain);
     const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
     try {
       if (f.blob) {
@@ -114,6 +115,12 @@
       } catch (_) {}
       throw e;
     }
+    if (f.redo) {
+      // the broken file this one stands in for, if that had another ending
+      const old = U.clean(f.was || f.name);
+      if (old !== name) await dir.removeEntry(old).catch(() => {});
+      return { was: 'saved', name };
+    }
     // the same picture/video may be here under another name (a re-upload, a repost): then this one goes again
     const listing = await listingOf(folder, dir);
     const mine = await fileIn(dir, name);
@@ -122,10 +129,10 @@
       const twin = await fileIn(dir, other);
       if (!twin || !(await Same.sameBytes(twin, mine))) continue;
       await dir.removeEntry(name);
-      return 'already';
+      return { was: 'already', name: other };
     }
     if (mine) listing.set(name, mine.size);
-    return 'saved';
+    return { was: 'saved', name };
   }
 
   BD.fs = {
@@ -242,12 +249,17 @@
       let already = 0;
       let net = false;
       const errors = [];
+      const told = []; // for the record of all downloads
+      const tell = (f, r) => told.push({ name: f.name, url: f.url, fallbacks: f.fallbacks, was: f.was, ...r });
       for (const f of post.files) {
         try {
-          if ((await writeOne(dir, f, post.folder, BD.namedById(post, f))) === 'already') already++;
+          const r = await writeOne(dir, f, post.folder, BD.namedById(post, f));
+          if (r.was === 'already') already++;
           else ok++;
+          tell(f, { ok: true, as: r.name });
         } catch (e) {
           if (f.optional) continue;
+          tell(f, { error: (e && e.message) || String(e) });
           if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'))
             return { ok, already, failed: 1, errors: [e.message], dir: '', stop: 'BinDown lost permission to write to the folder - run Download all again and re-select it.' };
           if (e instanceof TypeError) net = true; // fetch blocked / network
@@ -256,6 +268,7 @@
       }
       if (net && ok + already === 0) throw Object.assign(new Error(errors[0] || 'fetch failed'), { fallback: true });
       const rec = BD.recordFor(post);
+      await BD.send({ type: 'bd:tracked', dir: `${root.name}/${post.folder}`, folder: post.folder, files: told, record: rec, post: { platform: post.platform, id: post.id, owner: post.owner } }).catch(() => {});
       if (rec && !errors.length && ok + already > 0) await BD.send({ type: 'bd:markDone', record: rec }).catch(() => {});
       if (!errors.length && ok + already > 0) {
         // remember which media we saved, so the same picture/video in another post (repost, retweet) isn't saved twice
