@@ -246,16 +246,25 @@
     });
   }
 
+  // -> false when the folder already has this very video (then nothing is saved)
   async function save(blob, filename) {
+    const dir = filename.slice(0, filename.lastIndexOf('/'));
+    const print = await g.BDSame.printOfBlob(blob).catch(() => null);
+    const ask = (msg) => api.runtime.sendMessage(msg).catch(() => null);
+    if (print && ((await ask({ type: 'bd:sameSaved', dir, print })) || {}).name) return false;
     const url = URL.createObjectURL(blob);
     const id = await api.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
     for (;;) {
       const [d] = await api.downloads.search({ id });
-      if (!d || d.state === 'complete') break;
+      if (!d || d.state === 'complete') {
+        if (d && print) await ask({ type: 'bd:remember', dir, print, name: d.filename.replace(/\\/g, '/').split('/').pop() });
+        break;
+      }
       if (d.state === 'interrupted') throw new Error('saving failed: ' + (d.error || 'interrupted'));
       await new Promise((r) => setTimeout(r, 500));
     }
     URL.revokeObjectURL(url);
+    return true;
   }
 
   // Many video servers only answer requests that look like they come from the page the video plays on.
@@ -310,9 +319,11 @@
         });
       }
       status('Saving...');
-      for (const f of files) await save(f.blob, `${job.dir}/${job.name}${f.suffix}.${f.ext}`);
+      let saved = 0;
+      for (const f of files) saved += await save(f.blob, `${job.dir}/${job.name}${f.suffix}.${f.ext}`);
       $('fill').style.width = '100%';
-      status(`Saved to Downloads/${job.dir}` + (files.length > 1 ? ' - video and audio are separate files (they could not be joined).' : '') + (files[0].ext === 'ts' ? ' (.ts file: plays in VLC and most players)' : ''));
+      if (!saved) status(`Already downloaded - it is in Downloads/${job.dir}`);
+      else status(`Saved to Downloads/${job.dir}` + (files.length > 1 ? ' - video and audio are separate files (they could not be joined).' : '') + (files[0].ext === 'ts' ? ' (.ts file: plays in VLC and most players)' : ''));
       document.title = 'Saved ' + job.name;
       $('cancel').textContent = 'Close';
     } finally {

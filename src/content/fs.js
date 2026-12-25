@@ -7,6 +7,7 @@
   const BD = g.BinDown;
   if (!BD || BD.fs) return;
   const U = BD.util;
+  const Same = g.BDSame;
   const supported = typeof g.showDirectoryPicker === 'function';
   let root = null;
 
@@ -48,7 +49,31 @@
       }
     }
   }
-  async function writeOne(dir, f) {
+  const fileIn = async (dir, name) => {
+    try {
+      return await (await dir.getFileHandle(name)).getFile();
+    } catch (e) {
+      if (e && (e.name === 'NotFoundError' || e.name === 'TypeMismatchError')) return null;
+      throw e;
+    }
+  };
+  // Every file of a folder and its size, read once per page and kept up to date as BinDown saves into it
+  const listings = new Map(); // folder path (lower case) -> Promise<Map(name -> size)>
+  const listingOf = (folder, dir) => {
+    const k = String(folder || 'misc').toLowerCase();
+    if (!listings.has(k))
+      listings.set(
+        k,
+        (async () => {
+          const m = new Map();
+          for await (const [name, h] of dir.entries()) if (h.kind === 'file') m.set(name, (await h.getFile()).size);
+          return m;
+        })()
+      );
+    return listings.get(k);
+  };
+  // -> 'saved' | 'already' (the folder already has it: by name, or - whatever its name - by every byte of it)
+  async function writeOne(dir, f, folder, named) {
     let body = null;
     let fileName = f.name;
     if (!f.blob) {
@@ -66,7 +91,14 @@
       }
       if (!body) throw new Error('HTTP ' + status);
     }
-    const name = await uniqueName(dir, U.clean(fileName));
+    const plain = U.clean(fileName);
+    const there = await fileIn(dir, plain);
+    if (named && there && there.size) {
+      if (body) body.cancel().catch(() => {});
+      return 'already';
+    }
+    // (an empty file is what a broken-off download left: it is replaced)
+    const name = there && !there.size ? plain : await uniqueName(dir, plain);
     const w = await (await dir.getFileHandle(name, { create: true })).createWritable();
     try {
       if (f.blob) {
@@ -82,6 +114,18 @@
       } catch (_) {}
       throw e;
     }
+    // the same picture/video may be here under another name (a re-upload, a repost): then this one goes again
+    const listing = await listingOf(folder, dir);
+    const mine = await fileIn(dir, name);
+    for (const [other, size] of listing) {
+      if (!mine || !mine.size || size !== mine.size || other === name) continue;
+      const twin = await fileIn(dir, other);
+      if (!twin || !(await Same.sameBytes(twin, mine))) continue;
+      await dir.removeEntry(name);
+      return 'already';
+    }
+    if (mine) listing.set(name, mine.size);
+    return 'saved';
   }
 
   BD.fs = {
@@ -105,6 +149,7 @@
       }
       if (!askIfMissing) return { ok: false };
       try {
+        listings.clear();
         root = await g.showDirectoryPicker({ id: 'bindown', mode: 'readwrite', startIn: 'downloads' });
         return { ok: true };
       } catch (e) {
@@ -119,6 +164,7 @@
     },
     forget() {
       root = null;
+      listings.clear();
     },
 
     // ---- reading back what is already in a folder (never creates the folder just to look) ----
@@ -128,6 +174,32 @@
       const out = [];
       if (d) for await (const [name, h] of d.entries()) if (h.kind === 'file') out.push({ name, exists: true });
       return out;
+    },
+    // which of these names the folder already has (an empty file doesn't count) -> { name: { have: true } }
+    async onDisk(folder, names) {
+      const d = await findDir(folder);
+      const out = {};
+      for (const n of (d && names) || []) {
+        const file = await fileIn(d, U.clean(n));
+        if (file && file.size) out[n] = { have: true };
+      }
+      return { names: out, copies: 0, dir: `${root.name}/${folder}` };
+    },
+    // Delete files whose every byte is the same as another file's in this folder (the plain-named / oldest one stays)
+    async removeCopies(folder) {
+      const d = await findDir(folder);
+      if (!d) return { removed: 0 };
+      const files = [];
+      for await (const [name, h] of d.entries()) if (h.kind === 'file' && name !== BD.LEDGER) files.push({ name, file: await h.getFile() });
+      let removed = 0;
+      for (const group of await Same.findCopies(files))
+        for (const c of group.copies)
+          try {
+            await d.removeEntry(c.name);
+            removed++;
+          } catch (e) {}
+      if (removed) listings.delete(String(folder || 'misc').toLowerCase());
+      return { removed };
     },
     async readText(folder, name) {
       const d = await findDir(folder);
@@ -167,29 +239,30 @@
         return { ok: 0, failed: 1, errors: [e.message], dir: '', stop: 'BinDown lost access to the folder - run Download all again and re-select it.' };
       }
       let ok = 0;
+      let already = 0;
       let net = false;
       const errors = [];
       for (const f of post.files) {
         try {
-          await writeOne(dir, f);
-          ok++;
+          if ((await writeOne(dir, f, post.folder, BD.namedById(post, f))) === 'already') already++;
+          else ok++;
         } catch (e) {
           if (f.optional) continue;
           if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'))
-            return { ok, failed: 1, errors: [e.message], dir: '', stop: 'BinDown lost permission to write to the folder - run Download all again and re-select it.' };
+            return { ok, already, failed: 1, errors: [e.message], dir: '', stop: 'BinDown lost permission to write to the folder - run Download all again and re-select it.' };
           if (e instanceof TypeError) net = true; // fetch blocked / network
           errors.push((e && e.message) || String(e));
         }
       }
-      if (net && ok === 0) throw Object.assign(new Error(errors[0] || 'fetch failed'), { fallback: true });
+      if (net && ok + already === 0) throw Object.assign(new Error(errors[0] || 'fetch failed'), { fallback: true });
       const rec = BD.recordFor(post);
-      if (rec && !errors.length && ok > 0) await BD.send({ type: 'bd:markDone', record: rec }).catch(() => {});
-      if (!errors.length && ok > 0) {
+      if (rec && !errors.length && ok + already > 0) await BD.send({ type: 'bd:markDone', record: rec }).catch(() => {});
+      if (!errors.length && ok + already > 0) {
         // remember which media we saved, so the same picture/video in another post (repost, retweet) isn't saved twice
         const keys = post.files.map((f) => f.key || BD.util.mediaKey(f.url)).filter(Boolean);
         if (keys.length) await BD.send({ type: 'bd:mediaMark', keys }).catch(() => {});
       }
-      return { ok, failed: errors.length ? 1 : 0, errors, dir: `${root.name}/${post.folder}` };
+      return { ok, already, failed: errors.length ? 1 : 0, errors, dir: `${root.name}/${post.folder}` };
     },
   };
 })(globalThis);

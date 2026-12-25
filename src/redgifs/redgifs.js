@@ -151,10 +151,13 @@ async function save() {
       return;
     }
     const filename = `${clean(s.rootFolder)}/redgifs/${gif.owner}/${v.name}`;
+    const look = await api.runtime.sendMessage({ type: 'bd:onDisk', folder: `redgifs/${gif.owner}`, names: [v.name], fresh: true }).catch(() => null);
+    const there = (look && look.names && look.names[v.name]) || {};
+    if (there.have) return status(`Already downloaded - it is in Downloads/${filename}`, 'good');
     const attempt = async (url) => {
       let id;
       try {
-        id = await api.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
+        id = await api.downloads.download({ url, filename, conflictAction: there.replace ? 'overwrite' : 'uniquify', saveAs: false });
       } catch (e) {
         return { ok: false, error: /cancel/i.test(String(e.message)) ? 'USER_CANCELED' : String(e.message || e) };
       }

@@ -12,20 +12,29 @@ const changed = [];
 let nextId = 0;
 const removedIds = [];
 const erased = [];
+const stored = {}; // the extension's storage
+const onlineFiles = {}; // url -> text, for the first 64 KB the background asks for before saving
+const realFetch = window.fetch.bind(window);
+window.fetch = async (u, o) => (/^(data|blob):/.test(u) ? realFetch(u, o) : u in onlineFiles ? new Response(onlineFiles[u], { status: 206, headers: { 'content-range': `bytes 0-${onlineFiles[u].length - 1}/${onlineFiles[u].length}` } }) : Promise.reject(new TypeError('offline')));
+const leavesEmpty = new Set(); // addresses whose failed download leaves an empty file under its name
+const onDiskNow = (full) => Object.values(items).some((d) => d && d.exists && d.filename.toLowerCase() === full.toLowerCase());
 globalThis.chrome = {
-  storage: { local: { get: async () => ({}), set: async () => {} } },
+  storage: { local: { get: async (k) => (k in stored ? { [k]: JSON.parse(JSON.stringify(stored[k])) } : {}), set: async (o) => void Object.assign(stored, o) } },
   runtime: { onMessage: { addListener() {} } },
   downloads: {
     onChanged: { addListener: (fn) => changed.push(fn) },
-    async download({ url, filename }) {
+    async download({ url, filename, conflictAction }) {
       const id = ++nextId;
-      attempts.push({ url, filename });
+      attempts.push({ url, filename, conflictAction });
       const list = outcomes[url] || ['ok'];
       const res = list.length > 1 ? list.shift() : list[0];
-      const full = 'C:\\Users\\me\\Downloads\\' + filename.replace(/\//g, '\\');
-      items[id] = { id, state: 'in_progress', filename: full };
+      let full = 'C:\\Users\\me\\Downloads\\' + filename.replace(/\//g, '\\');
+      if (conflictAction === 'uniquify') for (let n = 1, plain = full; onDiskNow(full); n++) full = plain.replace(/(\.[^.\\]*)?$/, ` (${n})$1`);
+      if (conflictAction === 'overwrite') for (const d of Object.values(items)) if (d && d.filename === full) d.exists = false;
+      items[id] = { id, state: 'in_progress', filename: full, url };
       setTimeout(() => {
-        items[id] = res === 'ok' ? { id, state: 'complete', filename: full, exists: true } : { id, state: 'interrupted', error: res, filename: full };
+        if (items[id].state !== 'in_progress') return; // cancelled
+        items[id] = res === 'ok' ? { id, state: 'complete', filename: full, exists: true, url, fileSize: (onlineFiles[url] || 'xx').length } : { id, state: 'interrupted', error: res, filename: full, url, exists: leavesEmpty.has(url), fileSize: 0 };
         changed.forEach((fn) => fn({ id, state: { current: items[id].state } }));
       }, 5);
       return id;
@@ -34,12 +43,13 @@ globalThis.chrome = {
       if (id) return [items[id]];
       return Object.values(items).filter((d) => d && (query || []).every((q) => (d.filename || '').toLowerCase().includes(q.toLowerCase())));
     },
-    async cancel() {},
+    async cancel(id) { items[id] = { ...items[id], state: 'interrupted', error: 'USER_CANCELED' }; changed.forEach((fn) => fn({ id, state: { current: 'interrupted' } })); },
     async removeFile(id) { if (!items[id] || !items[id].exists) throw new Error('not there'); items[id].exists = false; removedIds.push(id); },
     async erase({ id }) { erased.push(id); delete items[id]; return [id]; },
   },
 };
 </script>
+<script src="../src/content/common/same.js"></script>
 <script src="../src/background.js"></script>
 <script>
 const out = document.getElementById('out');
@@ -102,6 +112,46 @@ function eq(name, a, b) {
   attempts.length = 0;
   const w = await writeText({ folder: 'bdsmlr/OldBlog', name: 'bindown-downloaded.txt', text: '# x\n42\n' });
   eq('record file: written in place (overwrite), as text, then dropped from the download list', [w.ok, attempts[0].filename, decodeURIComponent(attempts[0].url.split(',')[1]), erased.length > 0], [true, 'BinDown/bdsmlr/OldBlog/bindown-downloaded.txt', '# x\n42\n', true]);
+
+  // ---- never the same file twice ----
+  const disk = (dir) => Object.values(items).filter((d) => d && d.exists && d.filename.includes('\\' + dir + '\\')).map((d) => d.filename.split('\\').pop()).sort();
+  const ig = (files, named) => handleDownload({ folder: 'someone', files, named: named !== false, record: { platform: 'instagram', owner: 'someone', id: 'P1' } });
+  await ig([{ url: 'https://ig/1', name: 'P1_1of2.jpg' }]);
+  delete stored['done:instagram:someone']; // another browser, or BinDown was removed: nothing is remembered
+  r = await ig([{ url: 'https://ig/1-new-address', name: 'P1_1of2.jpg' }, { url: 'https://ig/2', name: 'P1_2of2.jpg' }]);
+  eq('a file already on the disk is not saved again, even with no memory of it; the missing one is', [r.ok, r.already, r.failed, disk('someone')], [1, 1, 0, ['P1_1of2.jpg', 'P1_2of2.jpg']]);
+  eq('...and the post is remembered as downloaded', stored['done:instagram:someone'], { P1: 1 });
+  r = await handleDownload({ folder: 'web/a.example', files: [{ url: 'https://w/1', name: 'image.jpg' }] });
+  r = await handleDownload({ folder: 'web/a.example', files: [{ url: 'https://w/2', name: 'image.jpg' }] });
+  eq('any website: two different pictures that happen to share a name are both saved', [r.ok, disk('a.example')], [1, ['image (1).jpg', 'image.jpg']]);
+
+  onlineFiles['https://b/first'] = onlineFiles['https://b/reupload'] = 'the very same video'; onlineFiles['https://b/other'] = 'some different video';
+  await handleDownload({ folder: 'bdsmlr/z', named: true, files: [{ url: 'https://b/first', name: '100_a.mp4' }] });
+  r = await handleDownload({ folder: 'bdsmlr/z', named: true, files: [{ url: 'https://b/reupload', name: '200_b.mp4' }, { url: 'https://b/other', name: '300_c.mp4' }] });
+  eq('the same video uploaded again in another post is recognised by its content', [r.ok, r.already, disk('z')], [1, 1, ['100_a.mp4', '300_c.mp4']]);
+  await removeSaved({ folder: 'bdsmlr/z', name: '100_a.mp4' });
+  r = await handleDownload({ folder: 'bdsmlr/z', named: true, files: [{ url: 'https://b/first', name: '100_a.mp4' }] });
+  eq('a file you deleted can be downloaded again', [r.ok, disk('z')], [1, ['100_a.mp4', '300_c.mp4']]);
+  onlineFiles['https://b/x1'] = onlineFiles['https://b/x2'] = 'at the same moment';
+  r = await handleDownload({ folder: 'bdsmlr/y', named: true, files: [{ url: 'https://b/x1', name: '1_x.mp4' }, { url: 'https://b/x2', name: '2_x.mp4' }] });
+  eq('the same video twice at the same moment is saved once', [r.ok, r.already, disk('y').length], [1, 1, 1]);
+
+  outcomes['https://ig/flaky'] = ['NETWORK_FAILED', 'ok']; leavesEmpty.add('https://ig/flaky'); attempts.length = 0;
+  r = await ig([{ url: 'https://ig/flaky', name: 'P9.mp4' }]);
+  eq('a retry replaces the empty file the failed try left: no "P9 (1).mp4", and not mistaken for "already there"', [r.ok, r.already, attempts.map((a) => a.conflictAction), disk('someone').filter((n) => /^P9/.test(n))], [1, 0, ['uniquify', 'overwrite'], ['P9.mp4']]);
+  attempts.length = 0; r = await ig([{ url: 'https://ig/again', name: 'P9.mp4', replace: true }]);
+  eq('a broken-off download is replaced, not skipped', [r.ok, attempts[0].conflictAction, disk('someone').filter((n) => /^P9/.test(n))], [1, 'overwrite', ['P9.mp4']]);
+
+  // copies this browser saved earlier
+  let nid = 5000; const old = (dir, name, fileSize, url) => (items[++nid] = { id: nid, state: 'complete', exists: true, fileSize, url: url || 'u' + nid, filename: `C:\\Users\\me\\Downloads\\BinDown\\${dir}\\${name}` });
+  old('tidy', 'A.jpg', 10); old('tidy', 'A (1).jpg', 10); old('tidy', 'A (2).jpg', 9); old('tidy', 'B (1).jpg', 5);
+  let t = await removeKnownCopies({ folder: 'tidy', named: true });
+  eq('cleanup from the download history: only the same-size copy of a file that is still there goes', [t.removed, disk('tidy')], [1, ['A (2).jpg', 'A.jpg', 'B (1).jpg']]);
+  old('web\\s', 'image.jpg', 10, 'https://s/1'); old('web\\s', 'image (1).jpg', 10, 'https://s/2'); old('web\\s', 'image (2).jpg', 10, 'https://s/1');
+  t = await removeKnownCopies({ folder: 'web/s', named: false });
+  eq('cleanup, any website: also has to come from the same address', [t.removed, disk('s')], [1, ['image (1).jpg', 'image.jpg']]);
+  stored.settings = { removeCopies: false }; old('tidy', 'A (3).jpg', 10); t = await removeKnownCopies({ folder: 'tidy', named: true }); delete stored.settings;
+  eq('cleanup switched off in the settings: nothing is deleted', t.removed, 0);
 
   // the background keeps itself awake while a download is pending (Chrome would otherwise stop it mid-download)
   eq('keeps awake only while work is pending', [(workStarted(), busy), (workEnded(), busy), (workEnded(), busy)], [1, 0, 0]);

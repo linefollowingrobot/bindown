@@ -52,7 +52,7 @@
   // The browser's own wording when this page can't reach BinDown's background - turned into something actionable.
   const LOST_LINK = /could not establish connection|receiving end does not exist|message port closed|message channel closed|extension context invalidated/i;
   function sendOnce(msg) {
-    const long = msg.type === 'bd:download' || msg.type === 'bd:sleep';
+    const long = /^bd:(download|sleep|removeCopies|onDisk)$/.test(msg.type);
     const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
     return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
       if (r && r.error) throw new Error(r.error);
@@ -173,6 +173,7 @@
     pageDelayMs: 1500,
     redgifsQuality: 'hd', // quality the Download button saves: 'hd' | 'sd' (the preview button lets you choose each time)
     dedupeMedia: true, // bulk jobs: save the same picture/video only once even when several posts (reposts, retweets) contain it
+    removeCopies: true, // delete byte-for-byte copies from a folder when it is used again
     dedupeSimilar: true, // bulk jobs: skip look-alike pictures (same photo re-compressed/resized); a better copy is still saved
     bdsmlrGifify: true, // bdsmlr: re-encode a short, silent "GIF" that bdsmlr saved as an .mp4 back into a real .gif
     useProxy: true, // fallback only: used when a RedGIFs / public X address can't be reached directly
@@ -315,6 +316,10 @@
       r.readAsDataURL(blob);
     });
   BD.blobToDataUrl = blobToDataUrl;
+  /* On these sites a file's name is made from the site's own post id, so the same name in the same folder is the same
+   * picture/video. (Not the names Facebook stories and unnamed pictures get, or names taken from a web page's title.) */
+  const ID_SITES = new Set(['instagram', 'facebook', 'twitter', 'reddit', 'redgifs', 'pinterest', 'bdsmlr']);
+  BD.namedById = (post, f) => ID_SITES.has(post.platform) && !/^fb_(story|img)_/.test((f && f.name) || '');
   // Files of a post may carry a Blob (WhatsApp statuses, RedGIFs loaded through a proxy).
   const saveFilesRaw = async (post) => {
     // Folder mode (Chrome): write straight into the folder you picked - silent, no Save dialogs.
@@ -335,17 +340,18 @@
     try {
       asData = !api.runtime.getURL('').startsWith('moz-extension:');
     } catch (e) {}
-    const files = await Promise.all(post.files.map(async (f) => (f.blob ? (asData ? { dataUrl: await blobToDataUrl(f.blob), name: f.name, optional: f.optional, key: f.key } : { blob: f.blob, name: f.name, optional: f.optional, key: f.key }) : f)));
+    const files = await Promise.all(post.files.map(async (f) => (f.blob ? (asData ? { dataUrl: await blobToDataUrl(f.blob), name: f.name, optional: f.optional, key: f.key, replace: f.replace } : { blob: f.blob, name: f.name, optional: f.optional, key: f.key, replace: f.replace }) : f)));
+    files.forEach((f, i) => !BD.namedById(post, f) && (files[i] = { ...f, named: false }));
     const t = setTimeout(() => BD.setNote(SAVE_HINT), 8000);
     try {
-      const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post) });
+      const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post), named: ID_SITES.has(post.platform) });
       if (res.failed && !res.canceled && post.proxyFallback) {
         // direct address unreachable (blocked?) -> fetch through a free proxy, then save the bytes ourselves
         try {
           const loaded = [];
           for (const f of post.files) {
             const r = f.blob ? { blob: f.blob } : await BD.fetchBlob(f.url, { proxy: true });
-            loaded.push({ name: f.name, blob: r.blob, optional: f.optional });
+            loaded.push({ name: f.name, blob: r.blob, optional: f.optional, replace: f.replace });
           }
           return await BD.saveFiles({ ...post, files: loaded, proxyFallback: false });
         } catch (e) {
@@ -361,43 +367,107 @@
 
   // Media already saved earlier (any post/run) - plus ones being saved right now by parallel workers.
   const reservedMedia = new Set();
-  // opts.dedupe: skip files whose media (see U.mediaKey, or file.key) was saved before. Used by bulk jobs; an explicit
-  // single click always saves what you asked for.
+  /* Every save, a single click included, first looks at what is really in the folder and leaves out what is there: a
+   * file you deleted can be downloaded again, one you have never is.
+   * opts.dedupe (bulk jobs): also skip media saved before into any folder (see U.mediaKey, or file.key). */
   BD.saveFiles = async (post, opts) => {
-    if (!(opts && opts.dedupe)) return saveFilesRaw(post);
-    const keyOf = (f) => f.key || U.mediaKey(f.url);
-    const keys = post.files.map(keyOf);
-    const wanted = keys.filter(Boolean);
-    let seen = new Set();
-    if (wanted.length) seen = new Set((await send({ type: 'bd:mediaSeen', keys: wanted })) || []);
-    const dup = (i) => keys[i] && (seen.has(keys[i]) || reservedMedia.has(keys[i]));
-    let files = post.files.filter((f, i) => !dup(i)).map((f) => ({ ...f, key: keyOf(f) || undefined }));
-    let skipped = post.files.length - files.length;
+    await tidy(post.folder, post.platform);
+    const all = post.files;
+    const look = await BD.onDisk(post, all.filter((f) => BD.namedById(post, f)).map((f) => f.name), !(opts && opts.dedupe));
+    const have = (f) => (look.names[f.name] || {}).have;
+    const already = all.filter(have).length;
+    if (already && opts && opts.dedupe) await learn(post, all.filter(have));
+    let files = all.filter((f) => !have(f)).map((f) => ((look.names[f.name] || {}).replace ? { ...f, replace: true } : f));
+    let skipped = 0;
     let imgNames = [];
-    // look-alike pictures (same photo re-compressed / resized): skip them, or save the better copy
-    if (opts.similar && BD.phash && files.length) {
-      const sim = await BD.phash.filterFiles(files, (u) => BD.fetchBlob(u));
-      skipped += sim.skipped;
-      files = sim.files;
-      imgNames = files.filter((f) => f.blob).map((f) => f.name);
+    let mine = [];
+    if (opts && opts.dedupe && files.length) {
+      files = files.map((f) => ({ ...f, key: f.key || U.mediaKey(f.url) || undefined }));
+      const wanted = files.map((f) => f.key).filter(Boolean);
+      const seen = new Set((wanted.length && (await send({ type: 'bd:mediaSeen', keys: wanted }))) || []);
+      const fresh = files.filter((f) => !f.key || !(seen.has(f.key) || reservedMedia.has(f.key)));
+      skipped = files.length - fresh.length;
+      files = fresh;
+      mine = files.map((f) => f.key).filter(Boolean);
+      mine.forEach((k) => reservedMedia.add(k));
     }
-    if (!files.length) {
-      // every file in this post was already saved from another post: nothing to download, but the post counts as done
-      const rec = recordFor(post);
-      if (rec) await send({ type: 'bd:markDone', record: rec }).catch(() => {});
-      return { ok: 0, failed: 0, errors: [], dir: '', duplicate: true, skippedFiles: skipped };
-    }
-    const mine = files.map((f) => f.key).filter(Boolean);
-    mine.forEach((k) => reservedMedia.add(k));
-    let res;
     try {
-      res = await saveFilesRaw({ ...post, files });
+      // look-alike pictures (same photo re-compressed / resized): skip them, or save the better copy
+      if (opts && opts.similar && BD.phash && files.length) {
+        const replace = new Set(files.filter((f) => f.replace).map((f) => f.name));
+        const sim = await BD.phash.filterFiles(files, (u) => BD.fetchBlob(u));
+        skipped += sim.skipped;
+        files = sim.files.map((f) => (replace.has(f.name) ? { ...f, replace: true } : f));
+        imgNames = files.filter((f) => f.blob).map((f) => f.name);
+      }
+      if (!files.length) {
+        // all of it is here already (or was saved from another post): nothing to download, and the post counts as done
+        const rec = recordFor(post);
+        if (rec) await send({ type: 'bd:markDone', record: rec }).catch(() => {});
+        return { ok: 0, failed: 0, errors: [], dir: look.dir || post.folder, duplicate: true, skippedFiles: skipped, already, copies: look.copies };
+      }
+      const res = await saveFilesRaw({ ...post, files });
+      if (imgNames.length && (res.failed || res.canceled || res.stop)) await send({ type: 'bd:imgForget', names: imgNames }).catch(() => {});
+      res.skippedFiles = skipped;
+      res.already = (res.already || 0) + already;
+      res.copies = look.copies;
+      return res;
     } finally {
       mine.forEach((k) => reservedMedia.delete(k));
     }
-    if (imgNames.length && (res.failed || res.canceled || res.stop)) await send({ type: 'bd:imgForget', names: imgNames }).catch(() => {});
-    res.skippedFiles = skipped;
-    return res;
+  };
+  // Files found in the folder that this BinDown knows nothing about (another browser saved them): remember which media
+  // they are, so the same picture/video in another post - a repost, a re-upload - is recognised too.
+  const REPOST_SITES = new Set(['reddit', 'twitter', 'pinterest', 'bdsmlr']);
+  async function learn(post, files) {
+    if (!REPOST_SITES.has(post.platform)) return;
+    const keys = files.map((f) => f.key || U.mediaKey(f.url)).filter(Boolean);
+    if (keys.length) await send({ type: 'bd:mediaMark', keys }).catch(() => {});
+    if (!(await viaFolder())) await send({ type: 'bd:learn', folder: post.folder, files: files.filter((f) => f.url).map((f) => ({ url: f.url, name: f.name })) }).catch(() => {});
+  }
+  // -> { names: { <name>: { have } | { replace } }, copies }. Not being able to look never stops a download.
+  BD.onDisk = async (post, names, fresh) => {
+    const none = { names: {}, copies: 0 };
+    if (!names.length) return none;
+    try {
+      const r = (await viaFolder()) ? await BD.fs.onDisk(post.folder, names) : await send({ type: 'bd:onDisk', folder: post.folder, names, fresh });
+      return r && r.names ? r : none;
+    } catch (e) {
+      return none;
+    }
+  };
+  // Extra copies left in a folder by earlier runs are deleted the first time the folder is used from this page.
+  const tidied = new Map(); // folder -> Promise<how many were removed>
+  function tidy(folder, platform) {
+    if (!folder) return Promise.resolve(0);
+    const k = String(folder).toLowerCase();
+    if (!tidied.has(k))
+      tidied.set(
+        k,
+        (async () => {
+          try {
+            if ((await BD.getSettings()).removeCopies === false) return 0;
+            const named = ID_SITES.has(platform) && !/^stories\//.test(k);
+            const r = (await viaFolder()) ? await BD.fs.removeCopies(folder) : await send({ type: 'bd:removeCopies', folder, named });
+            const n = (r && r.removed) || 0;
+            if (n && BD.job) BD.job.stats.removed = (BD.job.stats.removed || 0) + n;
+            else if (n) toast(`Deleted ${n} duplicate file${n === 1 ? '' : 's'} from ${folder}`);
+            return n;
+          } catch (e) {
+            return 0;
+          }
+        })()
+      );
+    return tidied.get(k);
+  }
+  BD.tidy = tidy;
+  BD.forgetTidied = () => tidied.clear();
+  // What to tell after a click: "Saved 2 files to ...", "Already downloaded: ..."
+  BD.savedText = (res) => {
+    const n = (x, word) => `${x} ${word}${x === 1 ? '' : 's'}`;
+    const old = res.copies ? `. This folder has duplicates from before: BinDown's toolbar icon > Clean up duplicates` : '';
+    if (!res.ok && res.already) return `Already downloaded - ${res.already === 1 ? 'it is' : 'all ' + res.already + ' files are'} in ${res.dir}${old}`;
+    return `Saved ${n(res.ok, 'file')} to ${res.dir}` + (res.already ? ` (${res.already} already there)` : '') + (res.failed ? ` (${res.failed} failed)` : '') + old;
   };
 
   /* ---- what's already on disk in a download folder, either way BinDown saves ----
@@ -586,7 +656,7 @@
       note: '',
       folder: '',
       known: 0,
-      stats: { total: null, seen: 0, done: 0, skipped: 0, failed: 0, files: 0, dupes: 0, gifs: 0 },
+      stats: { total: null, seen: 0, done: 0, skipped: 0, failed: 0, files: 0, dupes: 0, gifs: 0, have: 0, removed: 0 },
       errors: [],
     });
     job.gate = async () => {
@@ -624,6 +694,9 @@
         BD.step('reading the download folder');
         await ledgers.load(plan.folder, async () => [...doneSet]);
       }
+      // (after the record of the folder was read: the ids in the names of deleted copies still count as downloaded)
+      BD.step('looking for duplicates in the download folder');
+      await tidyUp(plan.folder, plan.platform);
       job.known = ledgers ? (await ledgers.load(plan.folder)).ids.size : doneSet.size;
       BD.step('loading settings');
       const it = plan.iterate(job);
@@ -632,6 +705,11 @@
       const dedupe = settings.dedupeMedia !== false;
       BD.step('collecting posts');
 
+      async function tidyUp(folder, platform) {
+        if (!folder) return;
+        const entry = ledgers && (await ledgers.load(folder));
+        if ((await tidy(folder, platform)) && entry) entry.dirty = true;
+      }
       const isDone = async (e) => {
         const id = String(e.id);
         if (doneSet.has(id)) return true;
@@ -642,6 +720,7 @@
         return !!(ledgers && a.folder && (await ledgers.has(a.folder, a.id, async () => [...(await doneFor(a.owner))])));
       };
       const handle = async (e) => {
+        if (e.folder) await tidyUp(e.folder, plan.platform);
         if (await isDone(e)) {
           job.stats.skipped++;
           job.stats.seen++;
@@ -660,11 +739,14 @@
           const post = await e.getPost();
           if (!post || !post.files.length) throw new Error('no downloadable media found');
           if (!post.record && plan.recordPlatform) post.record = { platform: plan.recordPlatform, owner: plan.owner, id: e.id };
+          await tidyUp(post.folder, post.platform);
           const res = await BD.saveFiles(post, { dedupe, similar: dedupe && settings.dedupeSimilar !== false });
           job.stats.files += res.ok;
           job.stats.dupes += res.skippedFiles || 0;
+          job.stats.have += res.already || 0;
+          job.copies = (job.copies || 0) + (res.copies || 0);
           if (res.duplicate) {
-            doneSet.add(String(e.id)); // all of it was already saved from another post (repost / retweet)
+            doneSet.add(String(e.id)); // all of it is in the folder, or was saved from another post (repost / retweet)
             job.stats.seen++;
             return;
           }
@@ -1161,7 +1243,7 @@ textarea.fld{min-height:52px;resize:vertical}
       if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
       if (res.stop) throw new Error(res.stop);
       if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
-      toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (res.failed ? ` (${res.failed} failed)` : '') + (post.notice ? ' - ' + post.notice : ''));
+      toast(BD.savedText(res) + (post.notice && res.ok ? ' - ' + post.notice : ''));
     } catch (e) {
       state = 'err';
       toast(e.message || String(e), true);
@@ -1200,7 +1282,7 @@ textarea.fld{min-height:52px;resize:vertical}
       if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
       if (res.stop) throw new Error(res.stop);
       if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
-      toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (post.notice ? ' - ' + post.notice : ''));
+      toast(BD.savedText(res) + (post.notice && res.ok ? ' - ' + post.notice : ''));
     } catch (e) {
       toast(e.message || String(e), true);
     } finally {
@@ -1513,13 +1595,17 @@ textarea.fld{min-height:52px;resize:vertical}
     out.push(h('div', { class: 'bar' + (pct == null && active ? ' ind' : '') }, fill));
     out.push(
       h('div', {}, s.total ? `${s.seen} / ${s.total} posts (${pct}%)` : `${s.seen} posts checked`),
-      h('div', { class: 'mut' }, `${s.files} files saved · ${s.done} new posts · ${s.skipped} skipped (already had)` + (s.dupes ? ` · ${s.dupes} repeat files skipped (same media in another post)` : '') + (s.gifs ? ` · ${s.gifs} old MP4s redone as GIFs` : "") + ` · ${s.failed} failed`)
+      h('div', { class: 'mut' }, `${s.files} files saved · ${s.done} new posts · ${s.skipped} skipped (already had)` + (s.have ? ` · ${s.have} files were already in the folder` : '') + (s.removed ? ` · ${s.removed} old duplicates deleted` : '') + (s.dupes ? ` · ${s.dupes} repeat files skipped (same media in another post)` : '') + (s.gifs ? ` · ${s.gifs} old MP4s redone as GIFs` : "") + ` · ${s.failed} failed`)
     );
     if (job.folder || job.where) out.push(h('div', { class: 'mut' }, 'Saving to: ' + (job.where || 'Downloads/') + (job.folder || '')));
     if (job.status === 'starting') out.push(h('div', { class: 'mut' }, 'Starting...'));
     if (active && job.step) out.push(h('div', { class: 'mut' }, 'Step: ' + job.step));
     if (job.status === 'running' && job.paused) out.push(h('div', { class: 'mut' }, 'Paused'));
     if (job.note) out.push(h('div', { class: 'mut' }, job.note));
+    if (job.copies)
+      out.push(
+        h('button', { class: 'act', onclick: () => send({ type: 'bd:openCleaner' }).catch((e) => toast(e.message, true)) }, 'Clean up duplicates', h('small', {}, `At least ${job.copies} duplicate files from before are in this folder`))
+      );
     if (job.status === 'finished') out.push(h('div', { class: 'good' }, 'Done.'));
     if (job.status === 'cancelled' && !job.fatal) out.push(h('div', { class: 'mut' }, 'Cancelled. Run again to continue where you left off.'));
     if (job.fatal) out.push(h('div', { class: 'bad' }, 'Stopped: ' + job.fatal + ' - run again later to continue.'));

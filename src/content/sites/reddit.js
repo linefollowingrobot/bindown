@@ -218,6 +218,7 @@
       const id = `${key}/${d.id}`;
       return {
         id,
+        folder: r.redgif ? '' : target.kind === 'u' ? 'reddit/u_' + target.name : 'reddit/' + (r.owner || 'reddit'),
         getPost: async () => {
           let post = r;
           if (r.redgif) {

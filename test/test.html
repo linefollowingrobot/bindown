@@ -22,6 +22,7 @@ globalThis.chrome = {
     if (m.type === 'bd:imgSeen') { const P = BinDown.phash, st = (window.imgStore = window.imgStore || []); const i = st.findIndex(x => P.similar(m.item, x)); if (i >= 0 && !P.better(m.item, st[i])) return 'dup'; if (i >= 0) st[i] = m.item; else st.push(m.item); return i >= 0 ? 'better' : 'new'; }
     if (m.type === 'bd:imgForget') { window.imgStore = (window.imgStore || []).filter(x => !(m.names || []).includes(x.name)); return {}; }
     // a fake Downloads folder as the download history shows it: disk['bdsmlr/blog'] = [{ name, exists }]
+    if (m.type === 'bd:onDisk') { const l = (window.disk || {})[String(m.folder).toLowerCase()] || []; const names = {}; for (const n of m.names) { const f = l.find(x => x.name.toLowerCase() === n.toLowerCase() && x.exists); if (f) names[n] = f.broken ? { replace: true } : { have: true }; } return { names, copies: 0, dir: 'BinDown/' + m.folder }; }
     if (m.type === 'bd:savedNames') return (window.disk || {})[String(m.folder).toLowerCase()] || [];
     if (m.type === 'bd:removeSaved') { const l = (window.disk || {})[String(m.folder).toLowerCase()] || []; const f = l.find(x => x.name.toLowerCase() === String(m.name).toLowerCase() && x.exists); if (f) f.exists = false; return { removed: f ? 1 : 0 }; }
     if (m.type === 'bd:writeText') { (window.diskText = window.diskText || {})[String(m.folder).toLowerCase() + '/' + m.name] = m.text; return { ok: true }; }
@@ -35,6 +36,7 @@ globalThis.chrome = {
   storage: { local: { get: async () => ({}) } },
 };
 </script>
+<script src="../src/content/common/same.js"></script>
 <script src="../src/content/core.js"></script>
 <script src="../src/content/fs.js"></script>
 <script src="../src/content/common/redgifs.js"></script>
@@ -276,7 +278,34 @@ setTimeout(async () => {
   eq('dedupe: first post saves 2, repost saves nothing, mixed post saves only the new one', [r1.ok, r2.duplicate === true && r2.ok === 0, r3.ok, r3.skippedFiles, dls.map(c => c.files.length)], [2, true, 1, 1, [2, 1]]);
   eq('dedupe: a duplicate-only post is still marked done (so it is not rescanned)', calls.some(c => c.type === 'bd:markDone' && c.record && c.record.id === 'r_a/2'), true);
   calls.length = 0; const r4 = await BD.saveFiles(pp('r_a/4', ['https://i.redd.it/aaa.jpg'])); // single click: no dedupe
-  eq('single (explicit) download is never skipped', [r4.ok, calls.filter(c => c.type === 'bd:download').length], [1, 1]);
+  eq('single click: media saved elsewhere (or deleted from this folder since) is downloaded', [r4.ok, calls.filter(c => c.type === 'bd:download').length], [1, 1]);
+  // ---- what is already in the folder is never saved again, a single click included ----
+  {
+    const wasDisk = window.disk;
+    window.disk = { 'reddit/pics': [{ name: 'k_0.jpg', exists: true }, { name: 'k_1.jpg', exists: false }, { name: 'k_2.jpg', exists: true, broken: true }], 'web/a.example': [{ name: 'image.jpg', exists: true }] };
+    const sentNow = async (p, o) => { const mine = []; const real = chrome.runtime.sendMessage; chrome.runtime.sendMessage = (m) => { if (m.type === 'bd:download' && m.folder === p.folder) mine.push(...m.files); return real(m); }; try { return [await BD.saveFiles(p, o), mine]; } finally { chrome.runtime.sendMessage = real; } };
+    const three = pp('k', ['https://i.redd.it/k0.jpg', 'https://i.redd.it/k1.jpg', 'https://i.redd.it/k2.jpg']);
+    let [k, sentK] = await sentNow(three);
+    eq('click: the picture that is there is skipped, a deleted one comes back, a broken-off one is redone', [k.ok, k.already, sentK.map((f) => [f.name, !!f.replace])], [2, 1, [['k_1.jpg', false], ['k_2.jpg', true]]]);
+    [k, sentK] = await sentNow({ ...three, files: three.files.slice(0, 1) });
+    eq('click on something you have: nothing is downloaded, and it says so', [sentK.length, k.duplicate, BD.savedText(k)], [0, true, 'Already downloaded - it is in BinDown/reddit/pics']);
+    [k, sentK] = await sentNow({ ...three, files: three.files.slice(0, 1) }, { dedupe: true });
+    eq('Download all with no memory of an earlier run: skipped as well', [sentK.length, k.duplicate, k.already], [0, true, 1]);
+    [k, sentK] = await sentNow({ platform: 'web', folder: 'web/a.example', files: [{ url: 'https://a.example/2/image.jpg', name: 'image.jpg' }] });
+    eq('any website: a name taken by some other picture does not stop a download', [k.ok, sentK[0].named], [1, false]);
+    eq('names that are not unique per picture are not trusted', [BD.namedById({ platform: 'facebook' }, { name: 'fb_photo_1.jpg' }), BD.namedById({ platform: 'facebook' }, { name: 'fb_img_9_1.jpg' }), BD.namedById({ platform: 'whatsapp' }, { name: 'whatsapp_x.jpg' })], [true, false, false]);
+    window.disk = wasDisk;
+  }
+  // ---- same file? ----
+  {
+    const S = BDSame, file = (name, text, at) => ({ name, file: new File([text], name, { lastModified: at || 1 }) });
+    eq('copy names, both browsers\' styles', [S.copyNumber('a.jpg', 'a (1).jpg'), S.copyNumber('a.jpg', 'a(2).jpg'), S.copyNumber('a.jpg', 'a.jpg'), S.copyNumber('a (1).jpg', 'a (1) (1).jpg'), S.copyNumber('a.jpg', 'ab (1).jpg'), S.copyNumber('half.mp4.part', 'half.mp4(1).part')], [1, 2, 0, 1, 0, 1]);
+    const long = 'x'.repeat(70000);
+    const g1 = await S.findCopies([file('p(1).jpg', long + 'A', 1), file('p.jpg', long + 'A', 5), file('q.jpg', long + 'B'), file('other-post.jpg', long + 'A', 9), file('e1.jpg', ''), file('e2.jpg', '')]);
+    eq('copies: every byte decides (not the size or the start), the plain-named oldest stays, empty files are no copies', g1.map((x) => [x.keep.name, x.copies.map((c) => c.name)]), [['p.jpg', ['other-post.jpg', 'p(1).jpg']]]);
+    const H = 3600 * 1000, now = 100 * H;
+    eq('empty leftovers: not while they may still be downloading', S.emptyLeftovers([file('old.mp4', '', now - 2 * H), file('new.mp4', '', now - 60000), file('busy.mp4', '', now - 2 * H), file('busy.mp4.part', 'zz', now - 1000), file('full.mp4', 'z', 1)], now).map((f) => f.name), ['old.mp4']);
+  }
   // parallel workers: the same media in two posts at the same moment is saved once
   store.media.clear(); calls.length = 0;
   const [pa, pb] = await Promise.all([BD.saveFiles(pp('p/1', ['https://i.redd.it/zzz.jpg']), { dedupe: true }), BD.saveFiles(pp('p/2', ['https://i.redd.it/zzz.jpg']), { dedupe: true })]);
@@ -434,8 +463,20 @@ setTimeout(async () => {
       const badRes = await BD.fs.save({ platform: 'web', folder: 'bd-fallback-test', files: [{ url: '/no-such-file.mp4', name: 'gone.mp4', fallbacks: [{ url: '/no-such-file-either.mp4' }] }] });
       const names = (await BD.fs.names('bd-fallback-test')).map((x) => x.name);
       eq('folder mode: a refused file falls back to its other addresses; when all are refused, nothing is left behind', [okRes.ok, /BinDown/.test(text || ''), badRes.ok, badRes.errors, names], [1, true, 0, ['HTTP 404'], ['clip.mp4']]);
+      // ---- folder mode: never the same file twice, and old copies are cleaned up ----
+      const dirN = await opfs.getDirectoryHandle('bd-same-test', { create: true });
+      const put = async (name, text) => { const w = await (await dirN.getFileHandle(name, { create: true })).createWritable(); await w.write(text); await w.close(); };
+      const namesN = async () => (await BD.fs.names('bd-same-test')).map((x) => x.name).sort();
+      const make = (name, text) => ({ platform: 'instagram', owner: 'o', id: name, folder: 'bd-same-test', files: [{ name, blob: new Blob([text]) }] });
+      await put('A.jpg', 'picture A'); await put('A (1).jpg', 'picture A'); await put('A(2).jpg', 'picture a'); await put('B.jpg', 'video B'); await put('repost_of_B.jpg', 'video B'); await put('broken.jpg', '');
+      BD.forgetTidied();
+      const s1 = await BD.saveFiles(make('A.jpg', 'picture A, new encoding'));
+      eq('folder mode: using the folder again deletes exact copies (and only those), and a taken name is not saved again', [s1.ok, s1.already, await namesN()], [0, 1, ['A(2).jpg', 'A.jpg', 'B.jpg', 'broken.jpg']]);
+      const s2 = await BD.saveFiles(make('third_post.jpg', 'video B')); const s3 = await BD.saveFiles(make('C.jpg', 'picture C')); const s4 = await BD.saveFiles(make('broken.jpg', 'now whole'));
+      eq('folder mode: same bytes under a new name are not kept; new media is; an empty leftover is replaced', [s2.ok, s2.already, s3.ok, s4.ok, await namesN(), await BD.fs.readText('bd-same-test', 'broken.jpg')], [0, 1, 1, 1, ['A(2).jpg', 'A.jpg', 'B.jpg', 'C.jpg', 'broken.jpg'], 'now whole']);
     } finally {
       BD.fs.forget();
+      await opfs.removeEntry('bd-same-test', { recursive: true }).catch(() => {});
       window.showDirectoryPicker = realPicker;
       await opfs.removeEntry('bd-fallback-test', { recursive: true }).catch(() => {});
     }

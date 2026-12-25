@@ -36,10 +36,15 @@
 <input id="fc" type="number" min="1" max="6">
 <label for="pd">Pause between Instagram pages, ms (higher = safer)</label>
 <input id="pd" type="number" min="500" max="15000" step="100">
+<h2>Duplicates</h2>
+<p class="mut">A picture or video that is already in the folder is never saved a second time.</p>
+<label style="display:flex;gap:6px;align-items:center"><input id="rc" type="checkbox" checked style="width:auto"> When a folder is used again, delete exact copies in it</label>
+<p style="margin-top:8px"><button id="clean" class="pri" style="width:100%">Clean up duplicates</button></p>
+<p class="mut" id="cleanHint">Finds and deletes the copies already on your disk.</p>
 <h2>Reposts and retweets</h2>
 <label style="display:flex;gap:6px;align-items:center"><input id="dd" type="checkbox" checked style="width:auto"> In "Download all", save the same picture/video only once (Reddit reposts, retweets, repins)</label>
 <label style="display:flex;gap:6px;align-items:center"><input id="ds" type="checkbox" checked style="width:auto"> Also skip look-alike pictures (same photo re-compressed or resized). If a later copy is sharper, that one is saved.</label>
-<p class="mut">Older, lower-quality copies are never deleted by BinDown.</p>
+<p class="mut">Lower-quality versions are never deleted: only copies that are the same byte for byte.</p>
 <p style="margin-top:8px"><button id="forgetImgs">Forget picture fingerprints</button> <span id="imgCount" class="mut"></span></p>
 <p style="margin-top:8px"><button id="forgetMedia">Forget which media I've saved</button> <span id="mediaCount" class="mut"></span></p>
 

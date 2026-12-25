@@ -253,6 +253,10 @@
     const post = tweetToPost(t);
     if (!post.files.length && !post.streams.length) throw new Error('No downloadable media in this post.');
     // videos known only by the playlist X's player loaded: their pieces are fetched and joined in a BinDown tab
+    const have = (await BD.onDisk(post, post.streams.map((s) => s.name + '.mp4'), true)).names;
+    const got = post.streams.filter((s) => (have[s.name + '.mp4'] || {}).have).length;
+    post.streams = post.streams.filter((s) => !(have[s.name + '.mp4'] || {}).have);
+    if (got && !post.streams.length && !post.files.length) return { handled: true, notice: `Already downloaded - it is in ${post.folder}` };
     for (const s of post.streams) await BD.send({ type: 'bd:grab', job: { kind: 'hls', url: s.url, name: s.name, ext: 'mp4', folder: post.folder, referer: location.href } });
     const streaming = post.streams.length ? `${post.streams.length === 1 ? 'the video is' : 'the videos are'} downloading in the new BinDown tab` : '';
     notice = [streaming, notice].filter(Boolean).join('; ');

@@ -9,6 +9,7 @@ const DEFAULTS = {
   useProxy: true,
   dedupeMedia: true,
   dedupeSimilar: true,
+  removeCopies: true,
   bdsmlrGifify: true,
   proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
 };
@@ -24,6 +25,7 @@ async function load() {
   $('pl').value = s.proxies.join('\n');
   $('dd').checked = s.dedupeMedia !== false;
   $('ds').checked = s.dedupeSimilar !== false;
+  $('rc').checked = s.removeCopies !== false;
   $('gf').checked = s.bdsmlrGifify !== false;
   const { imgs = [] } = await api.storage.local.get('imgs');
   $('imgCount').textContent = imgs.length + ' remembered';
@@ -37,7 +39,8 @@ $('forgetImgs').addEventListener('click', async () => {
   $('imgCount').textContent = '0 remembered';
 });
 $('forgetMedia').addEventListener('click', async () => {
-  await api.storage.local.remove('media');
+  const all = await api.storage.local.get(null);
+  await api.storage.local.remove(['media', ...Object.keys(all).filter((k) => k.startsWith('files:'))]);
   $('mediaCount').textContent = '0 remembered';
 });
 
@@ -57,6 +60,11 @@ $('forgetMedia').addEventListener('click', async () => {
   } catch (e) {}
 })();
 
+$('clean').addEventListener('click', () => {
+  api.tabs.create({ url: api.runtime.getURL('clean/clean.html') });
+  window.close();
+});
+if (typeof showDirectoryPicker !== 'function') $('cleanHint').textContent += ' Firefox lets an extension delete by itself only what it saved since Firefox was started, so use this for older copies.';
 $('rglink').addEventListener('click', () => {
   api.tabs.create({ url: api.runtime.getURL('redgifs/redgifs.html') });
   window.close();
@@ -77,6 +85,7 @@ $('save').addEventListener('click', async () => {
       useProxy: $('px').checked,
       dedupeMedia: $('dd').checked,
       dedupeSimilar: $('ds').checked,
+      removeCopies: $('rc').checked,
       bdsmlrGifify: $('gf').checked,
       proxies: proxies.length ? proxies : DEFAULTS.proxies,
     },

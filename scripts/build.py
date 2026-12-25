@@ -12,7 +12,7 @@ VERSION = "0.1.0"
 
 PINTEREST = ["com", "co.uk", "ca", "de", "fr", "es", "it", "in", "com.au"]
 X_MATCHES = ["*://x.com/*", "*://*.x.com/*", "*://twitter.com/*", "*://*.twitter.com/*"]
-CORE = ["content/core.js", "content/fs.js", "content/phash.js"]
+CORE = ["content/common/same.js", "content/core.js", "content/fs.js", "content/phash.js"]
 GROUPS = [
     (["*://*.instagram.com/*"], CORE + ["content/sites/instagram-extract.js", "content/sites/instagram.js"]),
     (["*://*.facebook.com/*"], CORE + ["content/sites/facebook-extract.js", "content/sites/facebook.js"]),
@@ -26,7 +26,7 @@ GROUPS = [
 # api.redgifs.com: RedGIFs API. cdn.syndication.twimg.com / syndication.twitter.com: X's public (login-free) embed data.
 # corsproxy.io / api.codetabs.com: the default free fallback proxies (public endpoints only, never your logged-in requests).
 # Every other website, and embedded players in any frame. generic.js stands aside where a site module above is running.
-ANY = ["content/core.js", "content/fs.js", "content/common/streams.js", "content/sites/generic.js"]
+ANY = ["content/common/same.js", "content/core.js", "content/fs.js", "content/common/streams.js", "content/sites/generic.js"]
 HOSTS = ["<all_urls>"] + sorted(
     {m for matches, _ in GROUPS for m in matches}
     | {
@@ -143,7 +143,7 @@ def manifest(browser):
     if browser == "chrome":
         m["background"] = {"service_worker": "background.js"}
     else:
-        m["background"] = {"scripts": ["background.js"]}
+        m["background"] = {"scripts": ["content/common/same.js", "background.js"]}
         m["browser_specific_settings"] = {
             "gecko": {
                 "id": "bindown@bindown.local",

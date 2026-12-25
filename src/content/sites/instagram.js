@@ -316,7 +316,7 @@
         post.owner = owner + '~highlights';
         post.folder = folder;
         post.files.forEach((f) => (f.name = `${String(i + 1).padStart(2, '0')}_${f.name}`)); // keeps the highlight in order
-        entries.push({ id: post.id, getPost: async () => post });
+        entries.push({ id: post.id, folder, getPost: async () => post });
       });
     }
     return {

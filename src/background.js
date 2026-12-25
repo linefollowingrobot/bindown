@@ -1,5 +1,8 @@
 /* BinDown background: performs downloads, tracks what has been downloaded, proxies cross-origin JSON. */
 const api = globalThis.browser ?? globalThis.chrome;
+// Chrome's background is a service worker that loads its helpers itself; Firefox lists them in the manifest
+if (!globalThis.BDSame && typeof importScripts === 'function') importScripts('content/common/same.js');
+const Same = globalThis.BDSame;
 
 const DEFAULTS = {
   rootFolder: 'BinDown',
@@ -10,6 +13,7 @@ const DEFAULTS = {
   useProxy: true,
   dedupeMedia: true,
   dedupeSimilar: true,
+  removeCopies: true,
   bdsmlrGifify: true,
   proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
 };
@@ -83,14 +87,16 @@ async function whileAwake(p) {
 
 /* ---- download + wait for completion ---- */
 const waiters = new Map();
+const naming = new Map(); // download id -> told the file name the browser settled on
 const live = new Set(); // download ids we started that haven't finished
 let epoch = 0; // bumped by abortAll(): queued files from an older epoch are skipped
 function finish(d) {
   live.delete(d.id);
+  naming.delete(d.id);
   const w = waiters.get(d.id);
   if (!w) return;
   waiters.delete(d.id);
-  w(d.state === 'complete' ? { ok: true } : { ok: false, error: d.error || 'interrupted' });
+  w(d.state === 'complete' ? { ok: true } : { ok: false, error: d.error || 'interrupted' }, d);
 }
 // Stop everything queued or in progress (used when the user cancels, or dismisses a Save dialog).
 function abortAll() {
@@ -98,14 +104,21 @@ function abortAll() {
   for (const id of Array.from(live)) api.downloads.cancel(id).catch(() => {});
 }
 api.downloads.onChanged.addListener((delta) => {
+  if (delta.filename && delta.filename.current && naming.has(delta.id)) naming.get(delta.id)(delta.filename.current);
   if (delta.state && delta.state.current !== 'in_progress') {
     api.downloads.search({ id: delta.id }).then(([d]) => d && finish(d));
   }
 });
-async function downloadOnce(url, filename) {
+const baseName = (p) => String(p).replace(/\\/g, '/').split('/').pop();
+const discard = (id) => Same.removeFile(api, id);
+/* One try. -> { ok, error?, landed?: the file name it got, already?: true }
+ * skipIfThere: the name says which picture/video this is, so when the browser has to number it ("x (1).jpg") the file
+ * is already in the folder - whoever saved it: this browser, another one, or a BinDown that has since been removed.
+ * The download is stopped and its numbered copy taken away. */
+async function downloadOnce(url, filename, { overwrite, skipIfThere } = {}) {
   let id;
   try {
-    id = await api.downloads.download({ url, filename, conflictAction: 'uniquify', saveAs: false });
+    id = await api.downloads.download({ url, filename, conflictAction: overwrite ? 'overwrite' : 'uniquify', saveAs: false });
   } catch (e) {
     const msg = String((e && e.message) || e);
     // Chrome rejects with "Download canceled by the user" when a Save dialog is dismissed
@@ -113,18 +126,161 @@ async function downloadOnce(url, filename) {
   }
   live.add(id);
   return new Promise((resolve) => {
-    waiters.set(id, resolve);
-    api.downloads.search({ id }).then(([d]) => d && d.state !== 'in_progress' && finish(d));
+    let landed = null;
+    let there = false;
+    const named = (full) => {
+      if (!full || landed) return;
+      landed = baseName(full);
+      if (!skipIfThere || !Same.copyNumber(baseName(filename), landed)) return;
+      there = true;
+      api.downloads.cancel(id).catch(() => {}); // (too late for a small file: then it is removed below)
+    };
+    naming.set(id, named);
+    waiters.set(id, async (r, d) => {
+      named(d && d.filename);
+      if (!there) return resolve({ ...r, landed });
+      if (r.ok) await discard(id);
+      else await api.downloads.erase({ id }).catch(() => {});
+      resolve({ ok: false, already: true });
+    });
+    api.downloads.search({ id }).then(([d]) => {
+      if (!d) return;
+      named(d.filename);
+      if (d.state !== 'in_progress') finish(d);
+    });
   });
 }
-// A flaky connection (reset, refused, timed out...) is retried several times with a growing wait between tries,
-// instead of giving up (or only trying once more) like a real file problem would deserve.
-async function downloadFile(url, filename, tries) {
+/* A flaky connection (reset, refused, timed out...) is retried several times with a growing wait between tries,
+ * instead of giving up (or only trying once more) like a real file problem would deserve.
+ * file: { named: the name identifies the media, replace: whatever holds the name is not a whole file, tried: Map }.
+ * A failed try can leave an empty file under the name it got: the next one replaces that instead of saving "x (1)". */
+async function downloadFile(url, filename, file, tries) {
   tries = tries || 4;
+  file = file || {};
+  file.tried = file.tried || new Map();
   for (let a = 1; ; a++) {
-    const r = await downloadOnce(url, filename);
-    if (r.ok || r.error === 'USER_CANCELED' || a >= tries || !isNetworkError(r.error)) return r;
+    const mine = file.tried.get(filename);
+    const target = mine ? filename.slice(0, filename.lastIndexOf('/') + 1) + mine : filename;
+    const overwrite = !!(mine || file.replace);
+    const r = await downloadOnce(url, target, { overwrite, skipIfThere: file.named && !overwrite });
+    if (r.landed) file.tried.set(filename, r.landed);
+    if (r.ok || r.already || r.error === 'USER_CANCELED' || a >= tries || !isNetworkError(r.error)) return r;
     await sleepBg(Math.min(45000, 4000 * 2 ** (a - 1))); // 4s, 8s, 16s, 32s...
+  }
+}
+
+/* ---- what is on the disk right now ----
+ * BinDown's own lists only know what THIS browser saved, and are gone when the add-on is removed: the disk decides.
+ * An extension can't look into the Downloads folder, but it can ask for a name and see whether the browser had to
+ * number it. Firefox does that with an empty file that is removed at once (about a tenth of a second); in Chrome,
+ * where each such file would pop up in the download bubble, its download history answers here, and downloadOnce()
+ * catches the rest. */
+const isFirefox = (() => {
+  try {
+    return api.runtime.getURL('').startsWith('moz-extension:');
+  } catch (e) {
+    return false;
+  }
+})();
+// -> how many files hold that name: 0 none, 1 "x.jpg", 2 "x.jpg" and "x(1).jpg"...
+async function takenTimes(path) {
+  const url = URL.createObjectURL(new Blob([]));
+  try {
+    const id = await api.downloads.download({ url, filename: path, conflictAction: 'uniquify', saveAs: false });
+    const d = await new Promise((resolve) => {
+      waiters.set(id, (r, item) => resolve(item));
+      api.downloads.search({ id }).then(([x]) => x && x.state !== 'in_progress' && finish(x));
+    });
+    const n = Same.copyNumber(baseName(path), baseName(d.filename));
+    await discard(id);
+    return n;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+const busyPaths = new Set(); // being saved right now (lower case)
+// names in a folder -> { name: { have: true } | { replace: true } }, plus copies: how many numbered copies turned up.
+// replace: nothing is there, or only a broken-off download (its "<name>.part" still exists) - save under exactly that
+// name. A name that is left out: can't tell (always so in Chrome for a file its history doesn't know).
+async function lookOnDisk(dir, names, fresh) {
+  const out = {};
+  let copies = 0;
+  if (!isFirefox) {
+    const there = new Set((await historyOf(dir, fresh)).filter((d) => d.exists !== false && d.fileSize !== 0).map((d) => baseName(d.filename).toLowerCase()));
+    for (const n of names) if (there.has(clean(n).toLowerCase())) out[n] = { have: true };
+    return { names: out, copies, dir };
+  }
+  const todo = names.slice();
+  const worker = async () => {
+    for (let n = todo.shift(); n !== undefined; n = todo.shift()) {
+      const path = `${dir}/${clean(n)}`;
+      try {
+        if (busyPaths.has(path.toLowerCase())) {
+          out[n] = { have: true };
+          continue;
+        }
+        const times = await takenTimes(path);
+        copies += Math.max(times - 1, 0);
+        out[n] = times && !(await takenTimes(path + '.part')) ? { have: true } : { replace: true };
+      } catch (e) {} // can't tell: download it (downloadOnce still notices a taken name)
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  return { names: out, copies, dir };
+}
+const onDisk = async ({ folder, names, fresh }) => lookOnDisk(await dirOf(folder), names || [], fresh);
+
+/* ---- the same picture/video under another name in the same folder (a re-upload, a repost) ----
+ * files:<folder> -> { fingerprint: file name }. Only trusted while that file is really still there. */
+let printChain = Promise.resolve();
+const printKey = (dir) => 'files:' + dir.toLowerCase();
+function rememberPrint(dir, print, name) {
+  printChain = printChain
+    .then(async () => {
+      const k = printKey(dir);
+      const o = (await api.storage.local.get(k))[k] || {};
+      o[print] = name;
+      await api.storage.local.set({ [k]: o });
+    })
+    .catch(() => {});
+  return printChain;
+}
+// -> the name this media already has in the folder, or null
+async function sameInFolder(dir, print) {
+  if (!print) return null;
+  const k = printKey(dir);
+  const name = ((await api.storage.local.get(k))[k] || {})[print];
+  return name && ((await lookOnDisk(dir, [name], true)).names[name] || {}).have ? name : null;
+}
+// Fingerprint of a file about to be saved; for an address only its first 64 KB is asked for. null: can't tell.
+async function printOf(f) {
+  try {
+    if (f.blob) return await Same.printOfBlob(f.blob);
+    if (f.dataUrl) return await Same.printOfBlob(await (await fetch(f.dataUrl)).blob());
+    if (!/^https?:/.test(f.url)) return null;
+    const stop = new AbortController();
+    const t = setTimeout(() => stop.abort(), 8000);
+    try {
+      const res = await fetch(f.url, { headers: { Range: `bytes=0-${Same.HEAD - 1}` }, credentials: 'omit', signal: stop.signal });
+      const total = res.status === 206 ? (/\/(\d+)\s*$/.exec(res.headers.get('content-range') || '') || [])[1] : res.status === 200 && !res.headers.get('content-encoding') && res.headers.get('content-length');
+      if (!+total || !res.body) return null;
+      const want = Math.min(Same.HEAD, +total);
+      const head = new Uint8Array(want);
+      const reader = res.body.getReader();
+      let n = 0;
+      while (n < want) {
+        const { done, value } = await reader.read();
+        if (done) return null;
+        head.set(value.subarray(0, want - n), n);
+        n += value.length;
+      }
+      return await Same.print(head.buffer, +total);
+    } finally {
+      clearTimeout(t);
+      stop.abort();
+    }
+  } catch (e) {
+    return null;
   }
 }
 
@@ -146,7 +302,17 @@ async function getDone({ platform, owner }) {
   return Object.keys((await api.storage.local.get(k))[k] || {});
 }
 
-async function handleDownload({ folder, files, record }) {
+// Note the fingerprints of files that are in the folder already (from their addresses: 64 KB each)
+async function learnPrints({ folder, files }) {
+  const dir = await dirOf(folder);
+  for (const f of files || []) {
+    const print = await printOf(f);
+    if (print) await rememberPrint(dir, print, clean(f.name));
+  }
+}
+const saving = new Map(); // folder + fingerprint -> settles when that file is done
+// named: file names identify the media (they carry the site's own post id), so a taken name means "already saved"
+async function handleDownload({ folder, files, record, named }) {
   const s = await getSettings();
   const dir = [s.rootFolder, ...String(folder || 'misc').split('/')].map(clean).join('/');
   const myEpoch = epoch;
@@ -156,13 +322,28 @@ async function handleDownload({ folder, files, record }) {
       // A file carrying a Blob (not a url) must become a blob: URL HERE, in the background's own context - one
       // created in a content script's page can't be read back by chrome.downloads.download(), which runs here.
       let objUrl = null;
+      let path = null;
+      let turn = null;
       try {
         if (myEpoch !== epoch) return { ok: false, error: 'ABORTED', optional: true }; // job was cancelled while queued
         const target = `${dir}/${clean(f.name)}`;
+        const print = await printOf(f);
+        if (print) {
+          // the same media twice at the same moment: the second waits for the first, then finds it
+          const key = printKey(dir) + '|' + print;
+          while (saving.has(key)) await saving.get(key);
+          let done;
+          saving.set(key, new Promise((r) => (done = r)));
+          turn = () => (saving.delete(key), done());
+          if (await sameInFolder(dir, print)) return { ok: false, already: true, optional: !!f.optional };
+        }
+        path = target.toLowerCase();
+        busyPaths.add(path);
+        const file = { named: named && f.named !== false, replace: !!f.replace };
         // made in the page (a converted GIF...): Chrome's messaging can't carry a Blob, so it arrives as a data: URL;
         // Firefox's can, and a Blob gets a blob: URL here (Chrome's service worker has no URL.createObjectURL)
         const url = f.dataUrl || (f.blob ? (objUrl = URL.createObjectURL(f.blob)) : f.url);
-        let r = await downloadFile(url, target);
+        let r = await downloadFile(url, target, file);
         if (r.error === 'USER_CANCELED') {
           abortAll(); // a Save dialog was dismissed: stop everything, never re-prompt
           return { ...r, optional: false };
@@ -170,29 +351,33 @@ async function handleDownload({ folder, files, record }) {
         // downloadFile already retried a flaky connection several times; this is one more try for anything else
         // (a transient disk/permission hiccup). Not for a definite answer from the server (404, 403...): asking
         // again for the same address just gets the same answer.
-        if (!r.ok && !f.optional && myEpoch === epoch && !isNetworkError(r.error) && !isServerAnswer(r.error)) r = await downloadFile(url, target);
+        if (!r.ok && !r.already && !f.optional && myEpoch === epoch && !isNetworkError(r.error) && !isServerAnswer(r.error)) r = await downloadFile(url, target, file);
         // Other addresses for the same picture/video (bdsmlr: its original file is sometimes gone, while the copy
         // the page actually shows still exists) - tried in order, only after the main address has failed.
         for (const alt of (!f.blob && !f.dataUrl && f.fallbacks) || []) {
-          if (r.ok || r.error === 'USER_CANCELED' || myEpoch !== epoch) break;
-          r = await downloadFile(alt.url, `${dir}/${clean(alt.name || f.name)}`);
+          if (r.ok || r.already || r.error === 'USER_CANCELED' || myEpoch !== epoch) break;
+          r = await downloadFile(alt.url, `${dir}/${clean(alt.name || f.name)}`, file);
         }
+        if (r.ok && print && r.landed) await rememberPrint(dir, print, r.landed);
         return { ...r, optional: !!f.optional };
       } finally {
+        if (path) busyPaths.delete(path);
+        if (turn) turn();
         release();
         if (objUrl) setTimeout(() => URL.revokeObjectURL(objUrl), 60000); // downloads.download() reads it asynchronously
       }
     })
   );
   const ok = results.filter((r) => r.ok).length;
-  const failed = results.filter((r) => !r.ok && !r.optional);
+  const already = results.filter((r) => r.already).length;
+  const failed = results.filter((r) => !r.ok && !r.already && !r.optional);
   const canceled = results.some((r) => r.error === 'USER_CANCELED');
-  if (record && failed.length === 0 && ok > 0) await markDone(record);
-  if (failed.length === 0 && ok > 0) {
-    const keys = files.filter((f, i) => f.key && results[i].ok).map((f) => f.key);
+  if (record && failed.length === 0 && ok + already > 0) await markDone(record);
+  if (failed.length === 0 && ok + already > 0) {
+    const keys = files.filter((f, i) => f.key && (results[i].ok || results[i].already)).map((f) => f.key);
     if (keys.length) await mediaMark({ keys });
   }
-  return { ok, failed: failed.length, errors: failed.map((f) => explainError(f.error)), dir, canceled };
+  return { ok, already, failed: failed.length, errors: failed.map((f) => explainError(f.error)), dir, canceled };
 }
 
 /* ---- files saved earlier through Downloads (when no folder was picked) ----
@@ -204,9 +389,18 @@ const dirOf = async (folder) => {
   return [s.rootFolder, ...String(folder || 'misc').split('/')].map(clean).join('/');
 };
 const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
-async function historyIn(folder) {
-  const dir = '/' + normPath(await dirOf(folder));
-  const last = clean(String(folder || 'misc').split('/').pop());
+const historyIn = async (folder) => historyOf(await dirOf(folder), true);
+const lately = new Map(); // folder -> { at, list }: during a long job the history is read again at most once a minute
+async function historyOf(path, fresh) {
+  const c = lately.get(path);
+  if (!fresh && c && Date.now() - c.at < 60000) return c.list;
+  const list = readHistory(path);
+  lately.set(path, { at: Date.now(), list });
+  return list;
+}
+async function readHistory(path) {
+  const dir = '/' + normPath(path);
+  const last = path.split('/').pop();
   const find = () => api.downloads.search({ query: [last], limit: 0 });
   const inDir = (d) => {
     const f = normPath(d.filename);
@@ -218,7 +412,6 @@ async function historyIn(folder) {
   await sleepBg(400);
   return (await find()).filter((d) => d.state === 'complete' && d.filename && inDir(d));
 }
-const baseName = (p) => String(p).replace(/\\/g, '/').split('/').pop();
 // -> [{ name, exists }] for everything ever saved into that folder
 async function savedNames({ folder }) {
   return (await historyIn(folder)).map((d) => ({ name: baseName(d.filename), exists: d.exists !== false }));
@@ -235,6 +428,23 @@ async function removeSaved({ folder, name }) {
     try {
       await api.downloads.erase({ id: d.id });
     } catch (e) {}
+  }
+  return { removed };
+}
+/* Numbered copies this browser itself saved earlier ("x.jpg", "x (1).jpg"), found in its download history, are deleted
+ * when the folder is used again. Nothing can be read back here, so all of this has to hold: the plain-named file still
+ * exists, the copy has exactly its size, and the name identifies the media (or both came from the same address).
+ * (Firefox forgets its list on every restart: there, and for copies saved by another browser, the Clean up page.) */
+async function removeKnownCopies({ folder, named }) {
+  if ((await getSettings()).removeCopies === false) return { removed: 0 };
+  const files = new Map();
+  for (const d of await historyIn(folder)) if (d.exists !== false && d.fileSize > 0) files.set(baseName(d.filename).toLowerCase(), d);
+  let removed = 0;
+  for (const [name, d] of files) {
+    const p = Same.parts(name);
+    const first = p.n && files.get(p.stem + p.ext);
+    if (!first || first.fileSize !== d.fileSize || !(named || (first.url && first.url === d.url))) continue;
+    if (await discard(d.id)) removed++;
   }
   return { removed };
 }
@@ -496,7 +706,7 @@ async function startOnOpenTabs() {
   if (!api.scripting) return;
   for (const tab of await api.tabs.query({ url: ['http://*/*', 'https://*/*'] })) {
     if (OWN_MODULES.test(tab.url || '')) continue;
-    api.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content/core.js', 'content/fs.js', 'content/common/streams.js', 'content/sites/generic.js'] }).catch(() => {});
+    api.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, files: ['content/common/same.js', 'content/core.js', 'content/fs.js', 'content/common/streams.js', 'content/sites/generic.js'] }).catch(() => {});
   }
 }
 async function checkAccess(ask) {
@@ -541,7 +751,7 @@ if (api.contextMenus) {
   api.contextMenus.onClicked.addListener(async (info) => {
     const r = await saveFromMenu(info).catch(() => ({ ok: 0 }));
     // a player that hides the real address (blob:) can't be saved this way
-    if (!r.ok && api.action) {
+    if (!r.ok && !r.already && api.action) {
       api.action.setBadgeText({ text: 'x' });
       setTimeout(() => checkAccess(false), 4000);
     }
@@ -589,6 +799,18 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return run(mediaSeen(msg));
     case 'bd:mediaMark':
       return run(mediaMark(msg));
+    case 'bd:onDisk':
+      return run(whileAwake(onDisk(msg)));
+    case 'bd:removeCopies':
+      return run(whileAwake(removeKnownCopies(msg)));
+    case 'bd:sameSaved':
+      return run(whileAwake(sameInFolder(msg.dir, msg.print).then((name) => ({ name }))));
+    case 'bd:remember':
+      return run(rememberPrint(msg.dir, msg.print, msg.name));
+    case 'bd:learn':
+      return run(whileAwake(learnPrints(msg)));
+    case 'bd:openCleaner':
+      return run(api.tabs.create({ url: api.runtime.getURL('clean/clean.html') }).then(() => ({})));
     case 'bd:savedNames':
       return run(savedNames(msg));
     case 'bd:removeSaved':

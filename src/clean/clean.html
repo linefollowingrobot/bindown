@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>BinDown - Clean up duplicates</title>
+<style>
+  :root{color-scheme:light dark;--bg:#fff;--fg:#111827;--mut:#6b7280;--line:#e5e7eb;--acc:#0f766e}
+  @media (prefers-color-scheme:dark){:root{--bg:#111827;--fg:#f3f4f6;--mut:#9ca3af;--line:#1f2937;--acc:#14b8a6}}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:620px;margin:40px auto;padding:0 16px}
+  h1{font-size:18px}
+  .mut{color:var(--mut)}
+  .bar{height:10px;background:var(--line);border-radius:6px;overflow:hidden;margin:14px 0 8px}
+  #fill{height:100%;width:0;background:var(--acc)}
+  #status.bad{color:#dc2626}
+  button{padding:9px 16px;border-radius:8px;border:1px solid var(--line);background:transparent;color:inherit;cursor:pointer;font-size:14px}
+  button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+  button:disabled{opacity:.5;cursor:default}
+  table{border-collapse:collapse;width:100%;margin-top:14px}
+  td{padding:4px 0;border-bottom:1px solid var(--line);word-break:break-word}
+  td+td{text-align:right;white-space:nowrap;padding-left:12px}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>Clean up duplicates</h1>
+  <p>Finds pictures and videos that were saved more than once in the same folder. Only exact copies count: every byte is compared, and one copy always stays.</p>
+  <p class="mut" id="how"></p>
+  <p><button id="pick" class="pri">Choose the folder</button> <button id="del" class="pri" hidden></button></p>
+  <input id="dir" type="file" webkitdirectory hidden>
+  <div class="bar" id="bar" hidden><div id="fill"></div></div>
+  <div id="status" role="status"></div>
+  <table id="list"></table>
+</main>
+<script src="../content/common/same.js"></script>
+<script src="clean.js"></script>
+</body>
+</html>

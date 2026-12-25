@@ -416,6 +416,8 @@
       if (r.status === 'failed') continue; // couldn't read it right now: try again on the next run
       if (r.status === 'converted') {
         const res = await BD.saveFiles({ platform: 'bdsmlr', folder: where.folder, files: [{ ...r.file, name: where.name.replace(/\.[A-Za-z0-9]+$/, '.gif') }] });
+        // (a GIF of it already there: leave both files, and don't convert it again on every run)
+        if (res && res.already && !res.failed) await BD.send({ type: 'bd:mediaMark', keys: [key] }).catch(() => {});
         if (!res || !res.ok || res.failed || res.canceled || res.stop) continue; // the GIF didn't save: keep the mp4
         await BD.saved.remove(where.folder, where.name);
         namesCache.delete(String(where.folder).toLowerCase());
@@ -685,7 +687,7 @@
       if (res.canceled || res.stop) throw new Error(res.stop || BD.SAVE_DIALOG_MSG);
       if (res.failed && !res.ok) throw new Error(res.errors[0] || 'Download failed');
       btn.style.background = '#16a34a';
-      BD.toast(`Saved ${res.ok} file${res.ok === 1 ? '' : 's'} to ${res.dir}` + (res.failed ? ` (${res.failed} failed)` : ''));
+      BD.toast(BD.savedText(res));
     } catch (e) {
       btn.style.background = '#dc2626';
       BD.toast(e.message || String(e), true);

@@ -353,7 +353,7 @@
           return BD.toast('Saved to your Downloads folder');
         }
         const res = await BD.saveFiles({ platform: 'web', folder: folder(), files: [{ blob, name: file }] });
-        BD.toast(res.ok ? `Saved to ${res.dir}` : res.errors[0] || 'Saving failed', !res.ok);
+        BD.toast(res.ok || res.already ? BD.savedText(res) : res.errors[0] || 'Saving failed', !res.ok && !res.already);
       } catch (e) {
         BD.toast(e.message || String(e), true);
       }
@@ -404,7 +404,7 @@
     if (o.kind === 'file') {
       if (choice.from || choice.to) throw new Error('A plain video file can\'t be cut here. Leave the times empty, or use "Record it while it plays".');
       const res = await BD.saveFiles({ platform: 'web', folder: folder(), files: [{ url: o.url, name: `${name}.${o.ext}` }] });
-      if (res.ok) return { handled: true, notice: `Saved to ${res.dir}` };
+      if (res.ok || res.already) return { handled: true, notice: BD.savedText(res) };
       if (res.canceled) throw new Error(BD.SAVE_DIALOG_MSG);
       // refused: some servers only serve the player's own page - the download page asks the way the player does
     }

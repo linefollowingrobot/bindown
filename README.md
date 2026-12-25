@@ -19,8 +19,8 @@ Reload the extension and refresh the site tab after every rebuild. Log in to the
 - **One item:** hover over a post / reel / story / pin / video and click the round teal button (top-right of the item).
 - **Panel:** the teal button at the bottom-right of every supported page opens the BinDown panel with options for the current page.
 - **Download all (Instagram and Facebook):** open a profile -> panel -> *Download all*. A progress bar shows posts done, files saved, skipped, failed; you can pause or cancel.
-  Files go to `Downloads/BinDown/<username>/`. Run it again any time: posts already downloaded are skipped, nothing is deleted or overwritten
-  (name clashes get a numeric suffix). The "already downloaded" list lives in the extension (toolbar icon -> *Download history*, where you can clear a profile to force a full re-download).
+  Files go to `Downloads/BinDown/<username>/`. Run it again any time: posts already downloaded are skipped, and so is every file that is
+  already in the folder (see *No repeats, and cleaning up old ones*). The "already downloaded" list lives in the extension (toolbar icon -> *Download history*, where you can clear a profile to force a full re-download).
 - Toolbar icon -> settings: root folder name, parallel downloads, delay between Instagram pages.
 
 ## What works, and how
@@ -58,9 +58,17 @@ Firefox keeps access to websites switched off, always so after updating or reloa
 Hover the video, click the button and choose **Record it while it plays**. It records at normal speed, in the quality now playing; *From* / *To* jump to that part first. Keep the tab visible and skip no ads into it (whatever plays is recorded). BinDown does not fetch YouTube's streams directly: that needs outside tools, and this extension installs nothing.
 Downloading from YouTube is against its terms (use it for your own or permitted videos), and extension stores reject add-ons that do it.
 
-## Reposts, retweets and duplicates
+## No repeats, and cleaning up old ones
 
-In "Download all" (Reddit, X, Pinterest, RedGIFs) the same picture or video is saved **only once**, even when many posts contain it (a reposted Reddit GIF, a retweeted video, a repin). It recognises the media itself (Reddit/imgur/Twitter/Pinterest media ids, RedGIFs id + quality), remembers across runs, and still marks the repeat post as done. Toggle it, or clear the memory, in the toolbar popup. A single click on a post always saves what you asked for.
+- **Already in the folder:** before every save, a single click included, BinDown looks at what is really in the folder. A file that is there is not downloaded again and the message says *Already downloaded*. It doesn't matter which browser saved it, or whether BinDown's own list was cleared. A file you deleted can be downloaded again, and a broken-off one is replaced. (Firefox can only tell by the `.part` file beside it. An empty file without one counts as there until *Clean up duplicates* removes it.)
+- **Any website:** names there come from the page's title, so the same name can be another picture. What is already saved is recognised by its content (its size and first 64 KB) instead, but only if this browser saved it with this version or later; a different picture is saved with a number, e.g. `name (1).jpg`.
+- **Reposts and retweets:** "Download all" (Reddit, X, Pinterest, RedGIFs) saves the same picture or video only once, even when many posts contain it. It recognises the media itself (the site's media id, or the content), remembers across runs, and still marks the repeat post as done. Toggle it, or clear the memory, in the toolbar popup.
+- **Copies from earlier runs** are deleted by themselves when a folder is used again. Switch this off in the popup (*When a folder is used again, delete exact copies in it*). How much it can do depends on the browser:
+  - Chrome with a chosen folder: every copy in that folder, after comparing every byte.
+  - Chrome saving to Downloads: copies that are in Chrome's own download history.
+  - Firefox: only what was saved since Firefox started. For older ones use the button below.
+- **Clean up duplicates** (toolbar icon): choose the BinDown folder in your Downloads. It lists how many exact copies there are in all its folders, and deletes them after you click *Delete*. Firefox asks whether to "upload" the folder; that is only its wording for reading it, and nothing leaves your computer.
+- Only copies in the **same folder** with exactly the same bytes are deleted; one always stays. A copy with another size or quality is kept. Deleted copies do not go to the Recycle Bin.
 
 ## X (Twitter)
 
@@ -113,7 +121,9 @@ Toolbar icon -> **Open the RedGIFs link downloader**: paste a link, preview, sav
 ```
 src/background.js        downloads queue, "already downloaded" store, cross-origin fetch
 src/content/core.js      hover button, panel UI, progress, bulk runner
+src/content/common/same.js  finds files with the same content, deletes a download for good
 src/content/sites/*.js   one file per site (detectTarget / resolve / context)
+src/clean/               the "Clean up duplicates" page
 src/popup/               settings + history
 scripts/build.py         makes dist/chrome and dist/firefox (the only difference is the manifest background + gecko id)
 test/test.html           open via any static server; runs the parser and bulk-runner checks
