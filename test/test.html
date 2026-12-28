@@ -423,14 +423,14 @@ setTimeout(async () => {
     let ne = null;
     try { await X.resolve({ id: '1900000000000000999' }); } catch (e) { ne = e.message; }
     eq('X post with nothing to go on: says which service refused, and to refresh', /^Could not load this post: X's page has not loaded this post's details, and X's public embed service could not help either \(HTTP 403 from cdn\.syndication.*Refresh the page/.test(ne), true);
-    // once X's player has loaded the video's playlist: the video comes from it (in a BinDown tab), no public service
+    // once X's player has loaded the video's playlist: the video comes from it (in the background), no public service
     const day = BD.util.ymd(new Date(TW.idTime('1900000000000000500')));
     window.postMessage({ __bindown: 1, site: 'x', t: 'playlists', list: [['amplify_video_thumb/1900000000000000888', 'https://video.twimg.com/amplify_video/1900000000000000888/pl/Abc.m3u8?tag=29']] }, location.origin);
     await new Promise((r) => setTimeout(r, 30));
     calls.length = 0;
     const ph = await X.resolve({ id: '1900000000000000500' });
     const grab = calls.find(c => c.type === 'bd:grab');
-    eq('X video known only by its playlist: pictures saved, the video sent to the BinDown tab as an HLS job, no public service', [calls.some(c => c.type === 'bd:fetchJson'), ph.files.length, grab && grab.job, /^the video is downloading in the new BinDown tab$/.test(ph.notice)],
+    eq('X video known only by its playlist: pictures saved, the video handed to the background as an HLS job, no public service', [calls.some(c => c.type === 'bd:fetchJson'), ph.files.length, grab && grab.job, /^the video is downloading in the background$/.test(ph.notice)],
       [false, 2, { kind: 'hls', url: 'https://video.twimg.com/amplify_video/1900000000000000888/pl/Abc.m3u8?tag=29', name: day + '_alice_1900000000000000500_3', ext: 'mp4', folder: 'twitter/alice', referer: location.href }, true]);
     // a GIF needs nothing: its file follows from its poster
     vtile.querySelector('video').setAttribute('poster', 'https://pbs.twimg.com/tweet_video_thumb/GifKey2?format=webp&name=large');
@@ -447,8 +447,8 @@ setTimeout(async () => {
     await new Promise((r) => setTimeout(r, 30));
     calls.length = 0;
     const only = await X.resolve({ id: '1900000000000000950' });
-    eq('X post that is only a video: "play it, then try again" until its playlist is known, then handed to the BinDown tab', [/^Could not read this post's video yet: .*\(HTTP 403.*Play the video for a moment/.test(nv), only, calls.filter(c => c.type === 'bd:grab').map(c => c.job.name)],
-      [true, { handled: true, notice: 'The video is downloading in the new BinDown tab' }, [BD.util.ymd(new Date(TW.idTime('1900000000000000950'))) + '_erin_1900000000000000950']]);
+    eq('X post that is only a video: "play it, then try again" until its playlist is known, then handed to the background', [/^Could not read this post's video yet: .*\(HTTP 403.*Play the video for a moment/.test(nv), only, calls.filter(c => c.type === 'bd:grab').map(c => c.job.name)],
+      [true, { handled: true, notice: 'The video is downloading in the background' }, [BD.util.ymd(new Date(TW.idTime('1900000000000000950'))) + '_erin_1900000000000000950']]);
     window.fetchJsonReply = null;
     box.remove();
   }
@@ -1096,6 +1096,27 @@ setTimeout(async () => {
     under.remove();
     header.remove();
     BM.syncButtons();
+  }
+
+  // ---- videos the background puts together: a box in the page, no tab ----
+  {
+    const J = (state, more) => BD.showJob({ id: 'j1', name: 'My video', live: false, state, text: state, ...more });
+    const root = document.querySelector(`#bindown-root[data-instance="${BD.instance}"]`), box = () => root && root.shadowRoot.querySelector('.job');
+    const acts = () => [...box().querySelectorAll('.act')], asked = calls.length;
+    eq('background download: the page has a place for its progress', [!!root, root && J('running', { text: '10%, 1.0 MB', part: 0.1 }), !!box()], [true, true, true]);
+    const cancel = acts()[0];
+    J('running', { text: '50%, 5.0 MB', part: 0.5 });
+    eq('background download: progress moves, the Cancel button stays put', [box().querySelector('.fill').style.width, box().querySelector('.mut').textContent, acts().length, acts()[0] === cancel], ['50%', '50%, 5.0 MB', 1, true]);
+    cancel.click();
+    eq('background download: Cancel is passed on', calls.slice(asked).filter((c) => /^bd:job/.test(c.type)).map((c) => [c.type, c.id]), [['bd:job:cancel', 'j1']]);
+    box().querySelector('.x').click(); J('running', { part: 0.6 });
+    const hidden = box().style.display; J('failed', { text: 'the server answered HTTP 403' });
+    eq('background download: hidden while it runs, back when it fails, with the reason', [hidden, box().style.display, box().querySelector('.bad').textContent, acts().length], ['none', '', 'the server answered HTTP 403', 0]);
+    box().querySelector('.x').click();
+    BD.showJob({ id: 'j2', name: 'Live', live: true, state: 'running', text: '', part: 0 });
+    eq('background download: a live stream can be stopped and saved', acts().map((b) => b.textContent), ['Stop now and save', 'Cancel']);
+    BD.showJob({ id: 'j2', state: 'cancelled' });
+    eq('background download: cancelled: the box goes', box(), null);
   }
 
   // ---- reloading the extension with the page still open: the new copy owns the page, the old copy's things go ----

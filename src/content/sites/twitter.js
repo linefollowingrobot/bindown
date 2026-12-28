@@ -2,7 +2,7 @@
  *  - A page-world hook (twitter-hook.js) learns tweets from the data X's own page loads (also what X's server streams
  *    into the page with its HTML), and the HLS playlist X's player loads for each video.
  *  - Single post not in what the page loaded: what the page itself shows - its pictures at full size, its GIFs, and its
- *    videos from the playlist the player loaded (joined in a BinDown tab) - else the public syndication endpoint, which
+ *    videos from the playlist the player loaded (joined in the background) - else the public syndication endpoint, which
  *    needs no login, optionally through the free proxies in Settings. Your logged-in X requests are never sent through
  *    a proxy.
  *  - Retweets / quote posts share the original's media, and BinDown's media memory saves each picture/video only once. */
@@ -252,13 +252,13 @@
     }
     const post = tweetToPost(t);
     if (!post.files.length && !post.streams.length) throw new Error('No downloadable media in this post.');
-    // videos known only by the playlist X's player loaded: their pieces are fetched and joined in a BinDown tab
+    // videos known only by the playlist X's player loaded: their pieces are fetched and joined in the background
     const have = (await BD.onDisk(post, post.streams.map((s) => s.name + '.mp4'), true)).names;
     const got = post.streams.filter((s) => (have[s.name + '.mp4'] || {}).have).length;
     post.streams = post.streams.filter((s) => !(have[s.name + '.mp4'] || {}).have);
     if (got && !post.streams.length && !post.files.length) return { handled: true, notice: `Already downloaded - it is in ${post.folder}` };
     for (const s of post.streams) await BD.send({ type: 'bd:grab', job: { kind: 'hls', url: s.url, name: s.name, ext: 'mp4', folder: post.folder, referer: location.href } });
-    const streaming = post.streams.length ? `${post.streams.length === 1 ? 'the video is' : 'the videos are'} downloading in the new BinDown tab` : '';
+    const streaming = post.streams.length ? `${post.streams.length === 1 ? 'the video is' : 'the videos are'} downloading in the background` : '';
     notice = [streaming, notice].filter(Boolean).join('; ');
     if (!post.files.length) return { handled: true, notice: notice.charAt(0).toUpperCase() + notice.slice(1) };
     if (notice) post.notice = notice;

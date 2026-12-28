@@ -129,3 +129,35 @@ async function history() {
   }
 }
 load();
+
+// videos being put together in the background (jobs.js), and how the last ones ended
+const nowRows = new Map();
+async function now() {
+  const { jobs = [], done = [] } = (await api.runtime.sendMessage({ type: 'bd:jobs' }).catch(() => null)) || {};
+  const list = [...jobs, ...done.filter((j) => Date.now() - j.at < 3600000)];
+  $('now').style.display = list.length ? '' : 'none';
+  for (const [id, r] of nowRows) if (!list.some((j) => j.id === id)) r.row.remove(), nowRows.delete(id);
+  for (const j of list) {
+    const going = !['done', 'failed', 'cancelled'].includes(j.state);
+    let r = nowRows.get(j.id);
+    if (!r || r.going !== going) {
+      if (r) r.row.remove();
+      r = { going, row: document.createElement('div'), text: document.createElement('span') };
+      r.row.className = 'row';
+      r.row.append(r.text);
+      const add = (label, type) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        b.addEventListener('click', () => api.runtime.sendMessage({ type, id: j.id }).then(now, now));
+        r.row.append(b);
+      };
+      if (going && j.live) add('Stop and save', 'bd:job:stop');
+      if (going) add('Cancel', 'bd:job:cancel');
+      nowRows.set(j.id, r);
+      $('nowList').append(r.row);
+    }
+    r.text.textContent = `${j.name}: ${j.text || j.state}`;
+  }
+}
+now();
+setInterval(now, 1000);

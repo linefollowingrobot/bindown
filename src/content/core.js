@@ -860,6 +860,10 @@ textarea.fld{min-height:52px;resize:vertical}
 .toast{position:fixed;right:18px;bottom:72px;z-index:2147483647;background:#111827;color:#f9fafb;padding:10px 14px;border-radius:10px;font-size:13px;
   box-shadow:0 6px 24px rgba(0,0,0,.5);border-left:4px solid #14b8a6;max-width:320px;display:none}
 .toast.bad{border-color:#dc2626}.toast.show{display:block}
+.jobs{position:fixed;left:18px;bottom:18px;z-index:2147483647;display:flex;flex-direction:column;gap:8px;width:290px;max-width:calc(100vw - 36px)}
+.job{background:#111827;color:#f9fafb;padding:10px 14px;border-radius:12px;font-size:12.5px;box-shadow:0 6px 24px rgba(0,0,0,.5);border-left:4px solid #14b8a6}
+.job.failed{border-color:#dc2626}.job b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.job .top{display:flex;align-items:center;gap:6px}.job .bar{height:6px;margin:7px 0 5px}.job .row .act{padding:6px 10px;margin:7px 0 0;font-size:12px}
 .modal{position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:16px}
 .card{background:#111827;color:#f3f4f6;border:1px solid #1f2937;border-radius:16px;padding:16px;width:min(520px,100%);max-height:92vh;overflow:auto;font-size:13px}
 .card.wide{padding:0;width:min(560px,100%);overflow:hidden}
@@ -1233,6 +1237,57 @@ textarea.fld{min-height:52px;resize:vertical}
     toastT = setTimeout(() => (ui.toast.className = 'toast'), bad ? 6000 : 4000);
   }
   BD.toast = toast;
+
+  /* ---- videos the background is putting together (jobs.js): a small box each, bottom left ---- */
+  const jobBoxes = new Map(); // id -> { el, hidden, timer }
+  const jobAsk = (type, id) => send({ type, id }).catch((e) => toast(e.message, true));
+  BD.showJob = function (j) {
+    if (!ui) return false;
+    let box = jobBoxes.get(j.id);
+    if (!box) {
+      if (j.state === 'cancelled') return true;
+      jobBoxes.set(j.id, (box = { el: h('div', { class: 'job' }) }));
+      if (!ui.jobs || !ui.jobs.isConnected) ui.root.append((ui.jobs = h('div', { class: 'jobs' })));
+      ui.jobs.append(box.el);
+    }
+    const drop = () => {
+      box.el.remove();
+      jobBoxes.delete(j.id);
+    };
+    const over = ['done', 'failed', 'cancelled'].includes(j.state);
+    if (j.state === 'cancelled') return drop(), true;
+    if (over) box.hidden = false; // (closing the box only hid the progress)
+    box.el.hidden = !!box.hidden;
+    box.el.style.display = box.hidden ? 'none' : '';
+    box.el.className = 'job ' + j.state;
+    const can = j.state === 'running' || j.state === 'waiting';
+    // (the buttons stay the same elements while only the numbers change: a click must not fall between two updates)
+    if (box.shape !== j.state) {
+      box.shape = j.state;
+      box.fill = h('div', { class: 'fill' });
+      box.bar = h('div', { class: 'bar' }, box.fill);
+      box.text = h('div', { class: j.state === 'failed' ? 'bad' : j.state === 'done' ? 'good' : 'mut' });
+      const close = h('button', { class: 'x', title: over ? 'Close' : 'Hide (the download goes on)', onclick: () => (over ? drop() : ((box.hidden = true), (box.el.style.display = 'none'))) }, '\u00d7');
+      box.el.replaceChildren(
+        ...[
+          h('div', { class: 'top' }, h('b', { title: j.name }, j.name), close),
+          over ? null : box.bar,
+          box.text,
+          can && h('div', { class: 'row' }, j.live && j.state === 'running' ? h('button', { class: 'act', onclick: () => jobAsk('bd:job:stop', j.id) }, 'Stop now and save') : null, h('button', { class: 'act', onclick: () => jobAsk('bd:job:cancel', j.id) }, 'Cancel')),
+        ].filter(Boolean)
+      );
+      clearTimeout(box.timer);
+      if (over) box.timer = setTimeout(drop, j.state === 'failed' ? 30000 : 8000);
+    }
+    box.bar.classList.toggle('ind', j.part == null);
+    if (j.part != null) box.fill.style.width = Math.round(j.part * 100) + '%';
+    box.text.textContent = j.text || '';
+    return true;
+  };
+  if (api && api.runtime && api.runtime.onMessage && typeof document !== 'undefined')
+    api.runtime.onMessage.addListener((m, sender, sendResponse) => {
+      if (m && m.type === 'bd:job' && m.job && BD.isCurrent()) sendResponse({ shown: BD.showJob(m.job) });
+    });
 
   async function downloadTarget(t) {
     const el = t.el;

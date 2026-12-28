@@ -51,8 +51,11 @@ globalThis.chrome = {
 </script>
 <script src="../src/content/common/same.js"></script>
 <script src="../src/record.js"></script>
+<script src="../src/content/common/streams.js"></script>
+<script src="../src/grab/grab.js"></script>
 <script src="../src/background.js"></script>
 <script src="../src/repair.js"></script>
+<script src="../src/jobs.js"></script>
 <script>
 const out = document.getElementById('out');
 const results = [];
@@ -217,6 +220,47 @@ function eq(name, a, b) {
     eq('without a record, the download history fills it: what failed is tried again, what you stopped or got later is not', olds, { 'cccc1_T.jpg': 'ok', 'cccc4_T.jpg': 'ok', 'cccc2_T.jpg': 'retry' });
     eq('files outside the BinDown folder are none of its business', (await BDRecord.get(['Other/file.jpg']))[0], undefined);
     await BDRecord.clear();
+  }
+
+  // ---- streamed videos are put together in the background, never in a tab ----
+  {
+    const shown = [], opened = [], rulesNow = new Map(); let tabs = [];
+    chrome.tabs = { create: async (o) => void opened.push(o), sendMessage: async (id, m, o) => { shown.push([id, o.frameId, m.job.state, m.job.text]); return { shown: o.frameId === 0 && !tabs.includes(id) }; } };
+    chrome.declarativeNetRequest = { getSessionRules: async () => [...rulesNow.values()], updateSessionRules: async ({ removeRuleIds, addRules }) => { (removeRuleIds || []).forEach((i) => rulesNow.delete(i)); (addRules || []).forEach((x) => rulesNow.set(x.id, x)); } };
+    const list = (...n) => '#EXTM3U\n' + n.map((x) => `#EXTINF:4,\n${x}.ts\n`).join('') + '#EXT-X-ENDLIST\n';
+    for (const x of ['one', 'two', 'three']) onlineFiles[`https://v/a/${x}.ts`] = `<${x}>`.repeat(20);
+    onlineFiles['https://v/a/x.m3u8'] = list('one', 'two', 'three'); onlineFiles['https://v/a/bad.m3u8'] = '#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x"\n#EXTINF:4,\none.ts\n#EXT-X-ENDLIST\n';
+    const job = (more) => ({ job: { kind: 'hls', url: 'https://v/a/x.m3u8', name: 'My clip', folder: 'web/v.example', referer: 'https://v.example/watch', ...more } });
+    const from = { tab: { id: 7 }, frameId: 3 };
+    const settled = async () => { for (let i = 0; i < 100 && BDJobs.all.size; i++) await new Promise((r) => setTimeout(r, 50)); await new Promise((r) => setTimeout(r, 20)); };
+    const first = await BDJobs.start(job(), from), twin = await BDJobs.start(job(), from);
+    eq('stream: a second click while it runs does not start it twice', [twin.id === first.id, twin.already, BDJobs.all.size, (stored.jobs || []).length], [true, true, 1, 1]);
+    await settled();
+    eq('stream: saved into its folder by the background; no tab is opened', [disk('v.example'), opened.length], [['My clip.ts'], 0]);
+    eq('stream: its page is told, from start to end', [shown[0].slice(0, 3), shown.at(-1)], [[7, 0, 'waiting'], [7, 0, 'done', 'Saved to BinDown/web/v.example (.ts file: plays in VLC and most players)']]);
+    eq('stream: nothing is left behind', [stored.jobs, rulesNow.size, BDJobs.rules.size], [[], 0, 0]);
+    shown.length = 0; await BDJobs.start(job(), from); await settled();
+    eq('stream: the same video again is not saved twice', [disk('v.example'), shown.at(-1)[3]], [['My clip.ts'], 'Already downloaded - it is in BinDown/web/v.example']);
+    shown.length = 0; tabs = [7]; await BDJobs.start(job({ url: 'https://v/a/bad.m3u8' }), from); await settled();
+    eq('stream: a failure says why, in the embedded player if the page itself has no BinDown', shown.at(-1), [7, 3, 'failed', 'This video is copy-protected (DRM). BinDown does not download protected streams.']);
+
+    // the Referer rules
+    BDJobs.all.set('A', { id: 'A', referer: 'https://a.example/1' }); BDJobs.all.set('B', { id: 'B', referer: 'https://a.example/2' }); BDJobs.all.set('C', { id: 'C', referer: 'https://c.example/' });
+    await BDJobs.allow('A', 'https://cdn/1'); await BDJobs.allow('B', 'https://cdn/2');
+    const rule = [...rulesNow.values()].map((x) => [x.condition.tabIds, x.condition.requestDomains, x.action.requestHeaders.map((h) => h.value)]);
+    let through = false; const late = BDJobs.allow('C', 'https://cdn/3').then(() => (through = true));
+    await new Promise((r) => setTimeout(r, 700)); const waited = !through; BDJobs.release('A'); BDJobs.release('B'); await late;
+    eq("stream: one Referer rule per server, for BinDown's own requests only; another website's video waits for its turn", [rule, waited, [...rulesNow.values()].map((x) => x.action.requestHeaders[0].value)], [[[[-1], ['cdn'], ['https://a.example/1', 'https://a.example']]], true, ['https://c.example/']]);
+    BDJobs.release('C'); BDJobs.all.clear();
+
+    // the browser was closed in the middle
+    const cut = (id, more) => ({ id, kind: 'hls', url: 'https://v/a/x.m3u8', ext: 'mp4', name: id, folder: 'web/again.example', tab: 7, frame: 0, at: Date.now(), tries: 0, live: false, before: 0, after: 0, from: 0, to: 0, ...more });
+    onlineFiles['https://v/a/y.m3u8'] = list('three', 'one');
+    stored.jobs = [cut('once'), cut('often', { tries: 2, url: 'https://v/a/y.m3u8' }), cut('old', { at: Date.now() - 9e7, url: 'https://v/a/y.m3u8' }), cut('was live', { live: true })];
+    await new Promise((r) => { const s = document.createElement('script'); s.src = '../src/jobs.js?again'; s.onload = r; document.body.append(s); });
+    await BDJobs.ready; await settled();
+    eq('stream: cut off by closing the browser: started again, but not for ever, and not a live one', [disk('again.example'), stored.jobs], [['once.ts'], []]);
+    delete chrome.tabs; delete chrome.declarativeNetRequest;
   }
 
   // the background keeps itself awake while a download is pending (Chrome would otherwise stop it mid-download)

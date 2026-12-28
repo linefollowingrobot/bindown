@@ -142,8 +142,9 @@ def manifest(browser):
     }
     if browser == "chrome":
         m["background"] = {"service_worker": "background.js"}
+        m["permissions"].append("offscreen")  # the invisible page that puts videos together (src/jobs.js)
     else:
-        m["background"] = {"scripts": ["content/common/same.js", "record.js", "content/common/gif-pool.js", "background.js", "repair.js"]}
+        m["background"] = {"scripts": ["content/common/same.js", "record.js", "content/common/gif-pool.js", "content/common/streams.js", "grab/grab.js", "background.js", "repair.js", "jobs.js"]}
         m["browser_specific_settings"] = {
             "gecko": {
                 "id": "bindown@bindown.local",

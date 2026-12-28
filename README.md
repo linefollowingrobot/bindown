@@ -38,10 +38,10 @@ Reload the extension and refresh the site tab after every rebuild. Log in to the
 Hover any picture or video, including videos in embedded players, and click the round button. Files go to `Downloads/<root>/web/<site>/`.
 
 - **Pictures:** `<img>` (the largest `srcset` / linked original), CSS backgrounds, canvas and inline SVG.
-- **Videos:** plain files, HLS (`.m3u8`) and DASH (`.mpd`) streams. When there are several qualities you get a list to pick from. Streams open a BinDown tab that downloads and assembles them; keep it open until it finishes.
+- **Videos:** plain files, HLS (`.m3u8`) and DASH (`.mpd`) streams. When there are several qualities you get a list to pick from. Streams are downloaded and put together in the background: no tab is opened. A small box at the bottom left of the page shows the progress, with *Cancel*; the toolbar popup lists them too. You can go on browsing or close the page. If the browser is closed in the middle, the download starts again when it is back.
 - **Output:** MP4 where the stream is MP4-based (separate video and audio are joined). Older MPEG-TS streams save as `.ts` (plays in VLC), and their separate audio, if any, as a second file.
 - **Part of a video:** type *From* / *To* times in the list (HLS, DASH and the helper). Cuts fall on segment edges, a few seconds apart. Plain files can't be cut.
-- **Live streams (HLS / DASH):** choose how many seconds before now (limited to what the server still keeps) and after now. The BinDown tab records them; *Stop now and save* ends early.
+- **Live streams (HLS / DASH):** choose how many seconds before now (limited to what the server still keeps) and after now. They are recorded in the background; *Stop now and save* in the progress box ends early. (Closing the browser loses a live recording.)
 - **Record it while it plays:** the fallback for any unprotected video, including WebRTC streams. Real time only, and some cross-site videos refuse it.
 - **Not supported:** DRM-protected video (Netflix, Prime Video, Disney+, Spotify and the like).
 
@@ -85,7 +85,7 @@ Downloading from YouTube is against its terms (use it for your own or permitted 
 
 ## X (Twitter)
 
-- Hover a post's photo/video -> round button on that photo/video, which saves all of the post's media (original-size photos, best-quality mp4 for videos/GIFs). A retweet saves the original's media; a quoted post's photo saves the quoted post's media. Works on X's rebuilt page (late 2026, no `data-testid` labels) and on the old one. BinDown learns posts from the data X's page loads, including what X's server streams in with a page opened directly. If a post's data still wasn't seen, what the page shows is used: photos at full size, GIFs from their file, and videos from the stream X's player loaded, which are joined in a BinDown tab (a video that hasn't played yet has no stream: play it for a moment, then click again). A video whose best quality is refused falls back to the next one.
+- Hover a post's photo/video -> round button on that photo/video, which saves all of the post's media (original-size photos, best-quality mp4 for videos/GIFs). A retweet saves the original's media; a quoted post's photo saves the quoted post's media. Works on X's rebuilt page (late 2026, no `data-testid` labels) and on the old one. BinDown learns posts from the data X's page loads, including what X's server streams in with a page opened directly. If a post's data still wasn't seen, what the page shows is used: photos at full size, GIFs from their file, and videos from the stream X's player loaded, which are joined in the background (a video that hasn't played yet has no stream: play it for a moment, then click again). A video whose best quality is refused falls back to the next one.
 - Profile -> **Download all media**: scans the Media tab (or the Posts tab, optionally including retweets) by scrolling for you; you must be logged in, and X only exposes roughly the latest 3,000 posts of a timeline.
 - Profile -> **Public timeline (no login needed)**: X's public embedded timeline, the latest ~100 posts with media; if X is blocked/geo-restricted for you it retries via the free proxies. Single posts the page can't load use the same public route.
 - Proxies are used **only for public, login-free requests**. Your logged-in X session is never sent through a proxy, so it can't leak. Free proxies are unreliable (on my test network every default one failed), so you can edit the list in the popup.
@@ -134,6 +134,8 @@ Toolbar icon -> **Open the RedGIFs link downloader**: paste a link, preview, sav
 ```
 src/background.js        downloads queue, "already downloaded" store, cross-origin fetch
 src/record.js            the record: one row for every file, in the browser's database
+src/jobs.js              videos that have to be put together (streams), in the background
+src/grab/                does that work: in Firefox's background, in Chrome in an invisible page
 src/repair.js            keeps the record, tries failed downloads again in the background
 src/content/core.js      hover button, panel UI, progress, bulk runner
 src/content/common/same.js  finds files with the same content, tells what a file really is, deletes a download for good

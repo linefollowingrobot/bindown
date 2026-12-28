@@ -407,11 +407,11 @@
       const res = await BD.saveFiles({ platform: 'web', folder: folder(), files: [{ url: o.url, name: `${name}.${o.ext}` }] });
       if (res.ok || res.already) return { handled: true, notice: BD.savedText(res) };
       if (res.canceled) throw new Error(BD.SAVE_DIALOG_MSG);
-      // refused: some servers only serve the player's own page - the download page asks the way the player does
+      // refused: some servers only serve the player's own page - the background asks the way the player does
     }
     const job = { kind: o.kind, url: o.url, pick: o.pick, ext: o.ext, height, name: o.live ? `${name}_live_${Date.now()}` : name, folder: folder(), referer: location.href, live: !!o.live, before: choice.before, after: choice.after, from: choice.from, to: choice.to };
-    await BD.send({ type: 'bd:grab', job });
-    return { handled: true, notice: 'Downloading in the new BinDown tab' };
+    const { already } = (await BD.send({ type: 'bd:grab', job })) || {};
+    return { handled: true, notice: already ? 'This is being downloaded already' : 'Downloading in the background' };
   }
 
   BD.register({

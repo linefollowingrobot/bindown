@@ -210,6 +210,25 @@ async function takenTimes(path) {
   }
 }
 const busyPaths = new Set(); // being saved right now (lower case)
+/* Firefox: what holds this name -> { times, part }. Asked twice at the same moment (a post and its repost), the second
+ * test would see the first one's empty test file "<name>.part", and take a whole file for a broken-off one: so both get
+ * one answer. Such a test file can also come back for a moment after it was removed: a ".part" that was not there a
+ * few seconds ago is ours. */
+const probing = new Map(); // path (lower case) -> the answer on its way
+const noPart = new Map(); // path (lower case) -> when it had no ".part"
+function probe(path) {
+  const k = path.toLowerCase();
+  if (!probing.has(k))
+    probing.set(k, (async () => {
+      const times = await takenTimes(path);
+      if (!times || Date.now() - (noPart.get(k) || 0) < 6000) return { times, part: false };
+      const part = (await takenTimes(path + '.part')) > 0;
+      if (noPart.size > 5000) noPart.clear();
+      if (!part) noPart.set(k, Date.now());
+      return { times, part };
+    })().finally(() => probing.delete(k)));
+  return probing.get(k);
+}
 // names in a folder -> { name: { have: true } | { replace: true } }, plus copies: how many numbered copies turned up.
 // replace: nothing is there, or only a broken-off download (its "<name>.part" still exists) - save under exactly that
 // name. A name that is left out: can't tell (always so in Chrome for a file its history doesn't know).
@@ -230,9 +249,8 @@ async function lookOnDisk(dir, names, fresh) {
           out[n] = { have: true };
           continue;
         }
-        const times = await takenTimes(path);
+        const { times, part } = await probe(path);
         copies += Math.max(times - 1, 0);
-        const part = times > 0 && (await takenTimes(path + '.part')) > 0;
         out[n] = times && !part ? { have: true } : part ? { replace: true, part } : { replace: true };
       } catch (e) {} // can't tell: download it (downloadOnce still notices a taken name)
     }
@@ -794,17 +812,6 @@ if (api.contextMenus) {
   });
 }
 
-async function openGrabber({ job }) {
-  if (!job || !/^https?:/.test(job.url) || !['hls', 'dash', 'file'].includes(job.kind)) throw new Error('nothing to download');
-  const secs = (v) => Math.max(0, Math.min(86400, +v || 0));
-  const s = await getSettings();
-  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-  const dir = [s.rootFolder, ...String(job.folder || 'web').split('/')].map(clean).join('/');
-  await api.storage.local.set({ ['job:' + id]: { kind: job.kind, url: job.url, pick: job.pick, ext: clean(job.ext || 'mp4'), name: clean(job.name), referer: job.referer, dir, height: secs(job.height), live: !!job.live, before: secs(job.before), after: secs(job.after), from: secs(job.from), to: secs(job.to) } });
-  await api.tabs.create({ url: api.runtime.getURL('grab/grab.html?job=' + id), active: true });
-  return {};
-}
-
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const run = (p) => {
     p.then((r) => sendResponse(r === undefined ? {} : r)).catch((e) => sendResponse({ error: String((e && e.message) || e) }));
@@ -829,8 +836,6 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return run(mediaList(sender));
     case 'bd:mediaType':
       return run(whileAwake(mediaType(msg)));
-    case 'bd:grab':
-      return run(openGrabber(msg));
     case 'bd:mediaSeen':
       return run(mediaSeen(msg));
     case 'bd:mediaMark':
@@ -873,4 +878,4 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 // (last: it uses what is defined above)
-if (typeof importScripts === 'function') importScripts('repair.js');
+if (typeof importScripts === 'function') importScripts('repair.js', 'jobs.js');
