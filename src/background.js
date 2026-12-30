@@ -1,4 +1,4 @@
-/* BinDown background: performs downloads, tracks what has been downloaded, proxies cross-origin JSON. */
+/* BinDown background: performs downloads, tracks what has been downloaded, fetches what a page may not. */
 const api = globalThis.browser ?? globalThis.chrome;
 // Chrome's background is a service worker that loads its helpers itself; Firefox lists them in the manifest
 if (!globalThis.BDSame && typeof importScripts === 'function') importScripts('content/common/same.js', 'record.js');
@@ -9,14 +9,22 @@ const DEFAULTS = {
   fileConcurrency: 3,
   postConcurrency: 2,
   pageDelayMs: 1500,
+//#full
   redgifsQuality: 'hd',
   useProxy: true,
+//#end
   dedupeMedia: true,
   dedupeSimilar: true,
+//#full
   removeCopies: true,
+//#store
+//~   removeCopies: false, // deleting files is something to switch on yourself
+//#end
   autoRepair: true,
+//#full
   bdsmlrGifify: true,
   proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
+//#end
 };
 async function getSettings() {
   const { settings = {} } = await api.storage.local.get('settings');
@@ -406,7 +414,7 @@ async function handleDownload({ folder, files, record, named, post }) {
         // (a transient disk/permission hiccup). Not for a definite answer from the server (404, 403...): asking
         // again for the same address just gets the same answer.
         if (!r.ok && !r.already && !f.optional && !f.once && myEpoch === epoch && !isNetworkError(r.error) && !isServerAnswer(r.error)) r = await downloadFile(url, target, file);
-        // Other addresses for the same picture/video (bdsmlr: its original file is sometimes gone, while the copy
+        // Other addresses for the same picture/video (the original file is sometimes gone, while the copy
         // the page actually shows still exists) - tried in order, only after the main address has failed.
         for (const alt of (!f.blob && !f.dataUrl && f.fallbacks) || []) {
           if (r.ok || r.already || r.error === 'USER_CANCELED' || myEpoch !== epoch) break;
@@ -591,9 +599,13 @@ function mediaMark({ keys }) {
 }
 
 /* ---- public (login-free) fetches for other sites' APIs ----
+//#full
  * Only these hosts, never with cookies. If one can't be reached directly (blocked / geo-restricted), the configured free
  * proxies are tried. Your logged-in requests are never sent through a proxy. */
 const PUBLIC_HOSTS = new Set(['api.redgifs.com', 'cdn.syndication.twimg.com', 'syndication.twitter.com']);
+//#store
+//~  * Never with cookies. */
+//#end
 // fetch that gives up instead of hanging (geo-blocked hosts often just never answer)
 function timedFetch(url, opts, ms) {
   const c = new AbortController();
@@ -601,7 +613,7 @@ function timedFetch(url, opts, ms) {
   return fetch(url, { ...opts, signal: c.signal }).finally(() => clearTimeout(t));
 }
 // The direct request itself, retried a few times with a longer timeout each try - a connection reset or a stall
-// is often just transient, so don't treat it as "blocked" (and fall to the proxies) on the first hiccup.
+// is often just transient, so don't treat it as "blocked" on the first hiccup.
 async function fetchDirectRetry(url, headers, tries) {
   tries = tries || 3;
   for (let a = 1; ; a++) {
@@ -615,7 +627,11 @@ async function fetchDirectRetry(url, headers, tries) {
     }
   }
 }
+//#full
 async function fetchPublic({ url, headers, proxy, as }) {
+//#store
+//~ async function fetchPublic({ url, headers, as }) {
+//#end
   const parse = async (res) => (as === 'text' ? res.text() : res.json());
   const host = new URL(url).hostname;
   let first;
@@ -629,6 +645,7 @@ async function fetchPublic({ url, headers, proxy, as }) {
     if (e === first && first && !/HTTP (403|451|5\d\d)/.test(first.message)) throw first;
     first = first || (/^did not answer/.test((e && e.message) || '') ? new Error(`${host} ${e.message} (blocked or geo-restricted?)`) : e);
   }
+//#full
   const s = await getSettings();
   if (!proxy || !s.useProxy || !PUBLIC_HOSTS.has(host) || !s.proxies.length) throw first;
   // try all configured proxies at once; first usable answer wins (each gives up after 9s)
@@ -645,6 +662,9 @@ async function fetchPublic({ url, headers, proxy, as }) {
   } catch (e) {
     throw new Error(`${first.message || first} - and none of the free proxies could reach it either`);
   }
+//#store
+//~   throw first;
+//#end
 }
 const handleFetchJson = (m) => fetchPublic({ ...m, as: 'json' });
 const handleFetchText = (m) => fetchPublic({ ...m, as: 'text' });
@@ -754,7 +774,11 @@ const mediaType = ({ url, referer }) =>
  * Firefox leaves newly requested website access switched OFF (always so when an older BinDown is updated or reloaded),
  * and then nothing of BinDown appears on any page: say so, with a page that asks for it. */
 const ALL_SITES = { origins: ['<all_urls>'] };
+//#full
 const OWN_MODULES = /^https?:\/\/([^/]*\.)?(instagram|facebook|pinterest|reddit|redgifs|twitter|x|bdsmlr)\.[a-z.]+\/|^https?:\/\/web\.whatsapp\.com\//i;
+//#store
+//~ const OWN_MODULES = /^https?:\/\/([^/]*\.)?(instagram|facebook|pinterest|reddit|twitter|x)\.[a-z.]+\/|^https?:\/\/web\.whatsapp\.com\//i;
+//#end
 async function startOnOpenTabs() {
   if (!api.scripting) return;
   for (const tab of await api.tabs.query({ url: ['http://*/*', 'https://*/*'] })) {
@@ -793,6 +817,9 @@ function mediaName(url) {
 async function saveFromMenu(info) {
   const url = info.srcUrl || '';
   if (!/^https?:/.test(url)) return { ok: 0 };
+//#store
+//~   if (/^https?:\/\/([^/]*\.)?(youtube\.com|youtube-nocookie\.com|youtu\.be)\//.test(info.frameUrl || info.pageUrl || '')) return { ok: 0 };
+//#end
   const { host, name, ext } = mediaName(url);
   const fallback = info.mediaType === 'video' ? 'mp4' : info.mediaType === 'audio' ? 'mp3' : 'jpg';
   const file = /\.[a-z0-9]{2,4}$/i.test(name) ? name : `${name || info.mediaType || 'file'}.${ext || fallback}`;
@@ -850,8 +877,10 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return run(rememberPrint(msg.dir, msg.print, msg.name));
     case 'bd:learn':
       return run(whileAwake(learnPrints(msg)));
+//#full
     case 'bd:toGif': // Firefox: the page hands over the clip, the background's workers convert it
       return run(whileAwake(globalThis.BDGifs ? BDGifs.make(msg.blob) : Promise.resolve({ status: 'failed', error: 'no converter here' })));
+//#end
     case 'bd:repairs':
       return run(repairsFor(msg));
     case 'bd:repairFailed':

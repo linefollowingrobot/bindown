@@ -3,7 +3,9 @@
  * Talks to the page's BinDown script only through postMessage: init in, choose / cancel out. */
 const api = globalThis.browser ?? globalThis.chrome;
 const $ = (id) => document.getElementById(id);
+//#full
 const DEFAULT_PROXIES = ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'];
+//#end
 
 let post = null;
 let current = null;
@@ -16,6 +18,7 @@ const setNote = (t, bad) => {
   $('note').className = bad ? 'bad' : '';
 };
 
+//#full
 async function settings() {
   try {
     return (await api.storage.local.get('settings')).settings || {};
@@ -23,6 +26,7 @@ async function settings() {
     return {};
   }
 }
+//#end
 const timed = (u, opts, ms) => {
   const c = new AbortController();
   const t = setTimeout(() => c.abort(), ms);
@@ -40,7 +44,9 @@ async function probe(url) {
 }
 
 async function fetchBlob(url) {
+//#full
   const s = await settings();
+//#end
   let err;
   try {
     const r = await timed(url, { credentials: 'omit' }, 15000);
@@ -52,6 +58,7 @@ async function fetchBlob(url) {
   } catch (e) {
     err = e && e.name === 'AbortError' ? new Error('no answer within 15 seconds') : e;
   }
+//#full
   const proxies = s.useProxy === false ? [] : s.proxies || DEFAULT_PROXIES;
   if (!proxies.length) throw err;
   try {
@@ -67,6 +74,9 @@ async function fetchBlob(url) {
   } catch (e) {
     throw err;
   }
+//#store
+//~   throw err;
+//#end
 }
 
 function play() {
@@ -102,10 +112,18 @@ async function onFail() {
   setNote('The video could not be played directly - checking why...');
   const p = await probe(current.url);
   const why = p.err ? p.err : p.status >= 400 ? `the server answered HTTP ${p.status}` : /video|octet/.test(p.type) ? `the server sent a video (${p.type}) but this browser can't play it` : `the server sent ${p.type}, not a video`;
+//#full
   setNote(`Could not play it directly: ${why}. Trying a free proxy...`, true);
+//#store
+//~   setNote(`Could not play it directly: ${why}. Loading it another way...`, true);
+//#end
   try {
     blobs[key] = await fetchBlob(current.url);
+//#full
     setNote(blobs[key].via ? `Loaded through the free proxy ${blobs[key].via} (its operator can see this video link).` : 'Loaded.');
+//#store
+//~     setNote('Loaded.');
+//#end
     if (current.key === key) play();
   } catch (e) {
     setNote(`Preview unavailable: ${why}. You can still try Download, or switch quality.`, true);
@@ -113,6 +131,7 @@ async function onFail() {
 }
 $('v').addEventListener('error', onFail);
 
+//#full
 $('proxy').onclick = async () => {
   const key = current.key;
   setNote('Loading through a free proxy...');
@@ -137,7 +156,12 @@ $('proxy').onclick = async () => {
   }
 };
 
+//#end
+//#full
 $('dl').onclick = () => send({ type: 'choose', key: current.key, blob: blobs[current.key] ? blobs[current.key].blob : null, remember: $('rem').checked });
+//#store
+//~ $('dl').onclick = () => send({ type: 'choose', key: current.key, blob: blobs[current.key] ? blobs[current.key].blob : null });
+//#end
 $('cancel').onclick = () => send({ type: 'cancel' });
 
 window.addEventListener('message', (e) => {

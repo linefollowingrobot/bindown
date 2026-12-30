@@ -3,8 +3,7 @@
  *    into the page with its HTML), and the HLS playlist X's player loads for each video.
  *  - Single post not in what the page loaded: what the page itself shows - its pictures at full size, its GIFs, and its
  *    videos from the playlist the player loaded (joined in the background) - else the public syndication endpoint, which
- *    needs no login, optionally through the free proxies in Settings. Your logged-in X requests are never sent through
- *    a proxy.
+ *    needs no login.
  *  - Retweets / quote posts share the original's media, and BinDown's media memory saves each picture/video only once. */
 (function (g) {
   'use strict';
@@ -358,7 +357,7 @@
     };
   }
 
-  // Latest ~100 public posts without logging in (X's embedded-timeline page), optionally through the free proxies.
+  // Latest ~100 public posts without logging in (X's embedded-timeline page).
   async function publicPlan(user) {
     const url = `https://syndication.twitter.com/srv/timeline-profile/screen-name/${encodeURIComponent(user)}?showReplies=false`;
     let html;
@@ -442,7 +441,11 @@
           {
             id: 'x-public',
             label: `Public timeline of @${prof} (no login needed)`,
+//#full
             hint: 'The latest ~100 posts with media from X’s public embedded timeline. If X is blocked or geo-restricted for you, it retries through the free proxies (Settings). Nothing from your X session is sent through a proxy.',
+//#store
+//~             hint: 'The latest ~100 posts with media from X’s public embedded timeline.',
+//#end
             platform: 'twitter',
             owner: prof,
             plan: () => publicPlan(prof),

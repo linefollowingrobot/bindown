@@ -3,7 +3,9 @@
  *   copies   byte-for-byte copies inside one folder             -> deleted, one always stays
  *   wrong    a video called .gif and the like                   -> the real GIF from the site; else the right ending
  *   broken   empty files, and error pages saved as a picture    -> downloaded again; gone from the site: deleted
+//#full
  *   clips    short silent bdsmlr videos that should be GIFs     -> made into GIFs here, from the file on the disk
+//#end
  * Chrome: the page gets the chosen folder itself (File System Access API). Firefox has no such API: choosing a folder
  * only lets the page read it. There a file is written by "downloading" it, and deleted by letting Firefox download an
  * empty file over it and then removing that download - which works only inside Downloads/<root folder>, so the page
@@ -12,15 +14,24 @@
   'use strict';
   const api = g.browser ?? g.chrome;
   const Same = g.BDSame;
+//#full
   const Clip = g.BDClip;
+//#end
   const Rec = g.BDRecord;
   const $ = (id) => document.getElementById(id);
   const picker = typeof g.showDirectoryPicker === 'function';
   const LEDGER = 'bindown-downloaded.txt';
+//#full
   const HOME = { reddit: 'https://www.reddit.com/', instagram: 'https://www.instagram.com/', bdsmlr: 'https://bdsmlr.com/', twitter: 'https://x.com/home', pinterest: 'https://www.pinterest.com/', redgifs: 'https://www.redgifs.com/' };
   const LABEL = { reddit: 'Reddit', instagram: 'Instagram', bdsmlr: 'bdsmlr', twitter: 'X', pinterest: 'Pinterest', redgifs: 'RedGIFs' };
+//#store
+//~   const HOME = { reddit: 'https://www.reddit.com/', instagram: 'https://www.instagram.com/', twitter: 'https://x.com/home', pinterest: 'https://www.pinterest.com/' };
+//~   const LABEL = { reddit: 'Reddit', instagram: 'Instagram', twitter: 'X', pinterest: 'Pinterest' };
+//#end
   const PATIENCE = { seconds: 120 }; // a site tab that saved nothing for so long is not going to
+//#full
   const MAX_SECONDS = 10.5; // the GIF rule (see gifify.js): no sound, 10 seconds or shorter
+//#end
   const n = (x, one, many) => `${x.toLocaleString()} ${x === 1 ? one : many || one + 's'}`;
   const size = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(b / 1e6, 0.1).toFixed(1) + ' MB');
   const span = (s) => (s < 90 ? 'about a minute' : s < 5400 ? `about ${Math.round(s / 60)} minutes` : `about ${Math.round(s / 3600)} hours`);
@@ -77,10 +88,12 @@
         if (kind === 'text' && f.file.size < 1e6) return void out.junk.push(f);
         const to = Same.rightName(f.name, kind);
         if (to !== f.name) return void out.wrong.push({ ...f, to, kind });
+//#full
         if (kind !== 'mp4' || !/^bdsmlr\//i.test(f.folder) || f.file.size > 15 * 1048576) return;
         if (names.has((f.folder + '/' + stemOf(f.name) + '.gif').toLowerCase())) return; // made already
         const info = await Clip.peek(f.file);
         if (info && info.audio === false && info.duration > 0 && info.duration <= MAX_SECONDS) out.clips.push({ ...f, info: { duration: info.duration, w: info.w, h: info.h } });
+//#end
       } catch (e) {} // can't be read right now: left alone
     });
     return out;
@@ -212,12 +225,13 @@
     if (extras.length) find('copies', `${n(extras.length, 'exact copy', 'exact copies')} of files in the same folder (${size(extras.reduce((a, x) => a + x.size, 0))})`, 'They are deleted for good, not put in the Recycle Bin. One of each always stays.', true);
     if (wrong.length) {
       const ask = sites(wrong.filter((f) => extOf(f.name) === 'gif'));
-      find('wrong', `${n(wrong.length, 'file')} with the wrong ending, such as a video called .gif`, (ask ? `The real GIF is fetched from ${ask}, in a tab BinDown opens. ` : '') + 'Where there is none, the file gets the ending that fits, so it opens.', true);
+      find('wrong', `${n(wrong.length, 'file')} with the wrong ending, such as a video called .gif`, (ask ? `The real GIF is fetched from ${ask}, in a tab BinDown opens. Where there is none, the` : 'The') + ' file gets the ending that fits, so it opens.', true);
     }
     if (broken) {
       const ask = sites([...empty, ...junk]);
-      find('broken', `${n(broken, 'empty or broken download')}`, (ask ? `They are downloaded again from ${ask}, in a tab BinDown opens. ` : '') + 'What the site no longer has is deleted.', true);
+      find('broken', `${n(broken, 'empty or broken download')}`, ask ? `They are downloaded again from ${ask}, in a tab BinDown opens. What the site no longer has is deleted.` : 'They are deleted.', true);
     }
+//#full
     if (clips.length) {
       const g2 = clips.reduce((a, f) => a + Clip.guess(f.info).bytes, 0);
       const secs = clips.reduce((a, f) => a + 0.3 + Clip.guess(f.info).bytes / 0.34 / 1.1e7, 0) / g.BDGifs.size;
@@ -228,6 +242,7 @@
       keep.append(Object.assign(document.createElement('input'), { type: 'checkbox', id: 'keepClips' }), ' Keep the .mp4 files too');
       $('finds').lastChild.lastChild.append(keep);
     }
+//#end
     const per = new Map();
     for (const x of [...extras, ...empty, ...wrong, ...junk, ...clips]) per.set(x.folder, (per.get(x.folder) || 0) + 1);
     const top = [...per].sort((a, b) => b[1] - a[1]);
@@ -265,7 +280,9 @@
     const said = [];
     const fail = (f, e) => errors.push(`${f.name}: ${(e && e.message) || e}`);
     const on = { copies: isOn('copies'), wrong: isOn('wrong'), broken: isOn('broken'), clips: isOn('clips') };
+//#full
     const keep = !!($('keepClips') && $('keepClips').checked);
+//#end
     const { extras, empty, wrong, junk, clips } = found;
     let removed = 0;
     const deleted = new Set();
@@ -292,7 +309,9 @@
     const say = () => status([lines.site, lines.clips].filter(Boolean).join(' - '));
     const jobs = [];
     if (!stopped && (on.wrong || on.broken)) jobs.push(viaSites(on.wrong ? wrong : [], on.broken ? [...empty, ...junk] : [], deleted, fail, (t) => ((lines.site = t), say())).then((t) => (lines.site = '', said.push(...t))));
+//#full
     if (!stopped && on.clips) jobs.push(makeGifs(clips, keep, fail, (t) => ((lines.clips = t), say())).then((t) => (lines.clips = '', said.push(t))));
+//#end
     await Promise.all(jobs);
     await Same.settled();
     progress(null);
@@ -312,7 +331,9 @@
     await Rec.put(rows);
     const tabs = [];
     const platforms = new Set(rows.map((r) => r.platform));
+//#full
     if (platforms.has('reddit')) platforms.delete('redgifs'); // (a Reddit tab does those as well)
+//#end
     for (const p of platforms) tabs.push(await api.tabs.create({ url: HOME[p], active: false }).catch(() => null));
     const now = async () => (rows.length ? await Rec.get(rows.map((r) => r.path)) : []);
     let settled = 0;
@@ -345,7 +366,7 @@
       await each([...wrong, ...broken].filter(left), 6, async (f) => {
         const r = state.get(f);
         try {
-          // the site works but wants a rest: a Reddit or bdsmlr tab gets the real GIF later, by itself
+          // the site works but wants a rest: a tab of that site gets the real GIF later, by itself
           if (f.to && fetched && r && r.state === 'ask') waiting++;
           else if (f.to) {
             if (all.has((f.folder + '/' + f.to).toLowerCase())) throw new Error(`there is another file called ${f.to}`);
@@ -366,6 +387,7 @@
     return [fetched ? `downloaded ${n(fetched, 'file')} again` : '', renamed ? `gave ${n(renamed, 'file')} the right ending` : '', gone ? `deleted ${n(gone, 'broken file')} the site no longer has` : '', waiting ? `${n(waiting, 'file')} will be tried again while you use the site` : ''].filter(Boolean);
   }
 
+//#full
   async function makeGifs(clips, keep, fail, say) {
     let made = 0;
     let asIs = 0;
@@ -400,6 +422,7 @@
     return `made ${n(made, 'GIF')} (${size(bytes)})` + (asIs ? `, left ${n(asIs, 'clip')} as a video` : '');
   }
 
+//#end
   // The media that had copies is what gets re-uploaded: note its fingerprint, so another re-upload isn't saved again
   async function remember(extras) {
     if (!source.base) return;

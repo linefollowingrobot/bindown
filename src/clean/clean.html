@@ -30,7 +30,7 @@
 <body>
 <main>
   <h1>Check my downloads</h1>
-  <p>Looks at every file BinDown saved, by any browser, and finds what is wrong: files saved twice, videos named .gif, downloads that broke off, and short clips that should be GIFs. Nothing is changed until you click Fix.</p>
+  <p>Looks at every file BinDown saved, by any browser, and finds what is wrong: files saved twice, videos named .gif<!--#full-->, short clips that should be GIFs<!--#end-->, and downloads that broke off. Nothing is changed until you click Fix.</p>
   <p class="mut" id="how"></p>
   <p><button id="pick" class="pri">Choose the folder</button> <button id="del" class="pri" hidden></button> <button id="stop" hidden>Stop</button></p>
   <input id="dir" type="file" webkitdirectory hidden>
@@ -47,9 +47,11 @@
 </main>
 <script src="../content/common/same.js"></script>
 <script src="../record.js"></script>
+<!--#full-->
 <script src="../content/common/gif-encoder.js"></script>
 <script src="../content/common/clip.js"></script>
 <script src="../content/common/gif-pool.js"></script>
+<!--#end-->
 <script src="clean.js"></script>
 </body>
 </html>

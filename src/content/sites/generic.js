@@ -5,7 +5,11 @@
   'use strict';
   const BD = g.BinDown;
   // sites with their own module (in the page itself; their embedded frames still get this one), whichever loads first
+//#full
   const OWN = /(^|\.)(instagram\.com|facebook\.com|pinterest\.[a-z.]+|reddit\.com|redgifs\.com|x\.com|twitter\.com|bdsmlr\.com)$|^web\.whatsapp\.com$/i;
+//#store
+//~   const OWN = /(^|\.)(instagram\.com|facebook\.com|pinterest\.[a-z.]+|reddit\.com|x\.com|twitter\.com)$|^web\.whatsapp\.com$/i;
+//#end
   const top = (() => {
     try {
       return g.top === g;
@@ -14,11 +18,17 @@
     }
   })();
   if (!BD || (typeof document !== 'undefined' && !g.__BD_TEST && (Object.keys(BD.sites).length || (top && OWN.test(location.hostname))))) return;
+//#store
+//~   // the store edition does not work on YouTube at all: neither on its pages nor in players embedded elsewhere
+//~   if (/(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(location.hostname)) return;
+//#end
   const U = BD.util;
   const S = g.BDStreams;
   const IMG_EXT = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'svg', 'bmp', 'heic', 'ico', 'tif', 'tiff'];
   const VID_EXT = ['mp4', 'webm', 'mov', 'm4v', 'mkv', 'ogv', 'ogg', 'flv', 'mp3', 'm4a'];
+//#full
   const onYouTube = () => /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(location.hostname);
+//#end
 
   const extOf = (url) => {
     try {
@@ -375,11 +385,17 @@
   async function videoPost(video) {
     const media = (await BD.send({ type: 'bd:mediaList' })) || {};
     const fetchText = (url) => BD.send({ type: 'bd:fetchText', url, media: true, referer: location.href });
+//#full
     const youtube = onYouTube();
+//#end
     const title = media.title || document.title;
     let options = [];
+//#full
     // YouTube's streams can't be fetched from outside its own player, so it is recorded instead
     if (!youtube) {
+//#store
+//~     {
+//#end
       const seen = media.items || [];
       options = await videoOptions(video, [...seen, ...fromTimeline().filter((t) => !seen.some((x) => x.url === t.url))], fetchText);
     }

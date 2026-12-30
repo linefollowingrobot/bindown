@@ -52,8 +52,12 @@
   // The browser's own wording when this page can't reach BinDown's background - turned into something actionable.
   const LOST_LINK = /could not establish connection|receiving end does not exist|message port closed|message channel closed|extension context invalidated/i;
   function sendOnce(msg) {
-    const long = /^bd:(download|sleep|removeCopies|onDisk|toGif|tracked)$/.test(msg.type);
-    const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches may try a direct request plus proxies
+//#full
+    const long = /^bd:(download|sleep|removeCopies|onDisk|tracked|toGif)$/.test(msg.type);
+//#store
+//~     const long = /^bd:(download|sleep|removeCopies|onDisk|tracked)$/.test(msg.type);
+//#end
+    const ms = long ? 10 * 60 * 1000 : /^bd:fetch/.test(msg.type) ? 45000 : 20000; // fetches are tried more than once
     return withTimeout(Promise.resolve(api.runtime.sendMessage(msg)), ms, msg.type).then((r) => {
       if (r && r.error) throw new Error(r.error);
       return r;
@@ -151,9 +155,11 @@
         return m ? 'x:vid:' + m[1] : null;
       }
       if (h.endsWith('pinimg.com')) return (m = p.match(/\/([0-9a-f]{20,})\.[A-Za-z0-9]+$/i)) ? 'pin:' + m[1].toLowerCase() : null;
+//#full
       // bdsmlr: a reblog shows the SAME uploaded file (served from its shared CDN, not the blog's own subdomain) under the
       // same /uploads/... path regardless of which blog's page it's viewed on - so this is what makes reblogs dedupe.
       if (h.endsWith('.bdsmlr.com') && /^\/uploads\//i.test(p)) return 'bdsmlr:' + p.toLowerCase();
+//#end
       return null;
     },
     unescapeJson(s) {
@@ -173,14 +179,22 @@
     fileConcurrency: 3,
     postConcurrency: 2,
     pageDelayMs: 1500,
+//#full
     redgifsQuality: 'hd', // quality the Download button saves: 'hd' | 'sd' (the preview button lets you choose each time)
+//#end
     dedupeMedia: true, // bulk jobs: save the same picture/video only once even when several posts (reposts, retweets) contain it
     autoRepair: true, // try failed downloads again by itself, in the background
+//#full
     removeCopies: true, // delete byte-for-byte copies from a folder when it is used again
+//#store
+//~     removeCopies: false, // delete byte-for-byte copies from a folder when it is used again
+//#end
     dedupeSimilar: true, // bulk jobs: skip look-alike pictures (same photo re-compressed/resized); a better copy is still saved
+//#full
     bdsmlrGifify: true, // bdsmlr: re-encode a short, silent "GIF" that bdsmlr saved as an .mp4 back into a real .gif
     useProxy: true, // fallback only: used when a RedGIFs / public X address can't be reached directly
     proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
+//#end
   };
   BD.getSettings = async function () {
     const { settings = {} } = await withTimeout(Promise.resolve(api.storage.local.get('settings')), 10000, 'reading settings');
@@ -216,13 +230,25 @@
       throw err;
     }
   };
+//#full
   // JSON from another site, fetched by the background script. proxy:true allows the proxy fallback (RedGIFs only).
   BD.bgFetchJson = (url, headers, proxy) => send({ type: 'bd:fetchJson', url, headers, proxy: !!proxy });
   BD.bgFetchText = (url, headers, proxy) => send({ type: 'bd:fetchText', url, headers, proxy: !!proxy });
 
+//#store
+//~   // JSON from another site, fetched by the background script.
+//~   BD.bgFetchJson = (url, headers) => send({ type: 'bd:fetchJson', url, headers });
+//~   BD.bgFetchText = (url, headers) => send({ type: 'bd:fetchText', url, headers });
+//#end
+//#full
   // Fetch a file as a Blob. Direct first; with proxy:true and the setting on, falls back to the configured free proxies.
+//#store
+//~   // Fetch a file as a Blob.
+//#end
   BD.fetchBlob = async function (url, opts) {
+//#full
     const proxy = opts && opts.proxy;
+//#end
     // The time limit covers the WHOLE download, not just the server's first answer: a file server that answers and
     // then stalls mid-file would otherwise hang this forever. `ms` is for the answer; after that, any 30 seconds
     // without a single new byte gives up (a big file that keeps arriving is fine, however long it takes).
@@ -258,7 +284,7 @@
     };
     let err;
     // A connection reset or stall is usually transient - retry the direct address a few times, waiting longer and
-    // allowing a longer timeout each time, before giving up on it (or falling back to a proxy).
+    // allowing a longer timeout each time, before giving up on it.
     const tries = (opts && opts.tries) || 3;
     for (let a = 1; a <= tries; a++) {
       const ms = 12000 + (a - 1) * 8000; // 12s, 20s, 28s
@@ -273,6 +299,7 @@
         else break;
       }
     }
+//#full
     const s = await BD.getSettings();
     if (!proxy || !s.useProxy || !s.proxies.length) throw err;
     try {
@@ -288,6 +315,9 @@
     } catch (e) {
       throw new Error((err && err.message) || String(err));
     }
+//#store
+//~     throw err;
+//#end
   };
 
   BD.setNote = function (t) {
@@ -321,9 +351,13 @@
   BD.blobToDataUrl = blobToDataUrl;
   /* On these sites a file's name is made from the site's own post id, so the same name in the same folder is the same
    * picture/video. (Not the names Facebook stories and unnamed pictures get, or names taken from a web page's title.) */
+//#full
   const ID_SITES = new Set(['instagram', 'facebook', 'twitter', 'reddit', 'redgifs', 'pinterest', 'bdsmlr']);
+//#store
+//~   const ID_SITES = new Set(['instagram', 'facebook', 'twitter', 'reddit', 'pinterest']);
+//#end
   BD.namedById = (post, f) => ID_SITES.has(post.platform) && !/^fb_(story|img)_/.test((f && f.name) || '');
-  // Files of a post may carry a Blob (WhatsApp statuses, RedGIFs loaded through a proxy).
+  // Files of a post may carry a Blob (WhatsApp statuses, for example).
   const saveFilesRaw = async (post) => {
     // Folder mode (Chrome): write straight into the folder you picked - silent, no Save dialogs.
     if (BD.fs && (await BD.fs.active())) {
@@ -352,6 +386,7 @@
     const t = setTimeout(() => BD.setNote(SAVE_HINT), 8000);
     try {
       const res = await send({ type: 'bd:download', folder: post.folder, files, record: recordFor(post), named: ID_SITES.has(post.platform), post: { platform: post.platform, id: post.id, owner: post.owner } });
+//#full
       if (res.failed && !res.canceled && post.proxyFallback) {
         // direct address unreachable (blocked?) -> fetch through a free proxy, then save the bytes ourselves
         try {
@@ -365,6 +400,7 @@
           /* keep the original failure */
         }
       }
+//#end
       return res;
     } finally {
       clearTimeout(t);
@@ -431,7 +467,11 @@
   };
   // Files found in the folder that this BinDown knows nothing about (another browser saved them): remember which media
   // they are, so the same picture/video in another post - a repost, a re-upload - is recognised too.
+//#full
   const REPOST_SITES = new Set(['reddit', 'twitter', 'pinterest', 'bdsmlr']);
+//#store
+//~   const REPOST_SITES = new Set(['reddit', 'twitter', 'pinterest']);
+//#end
   async function learn(post, files) {
     if (!REPOST_SITES.has(post.platform)) return;
     const keys = files.map((f) => f.key || U.mediaKey(f.url)).filter(Boolean);
@@ -583,8 +623,13 @@
   }
   BD.makeLedgers = makeLedgers;
 
+//#full
   // Posts with several qualities (RedGIFs): pick one without asking.
   const variantFile = (post, v) => ({ url: v.url, name: v.name, key: post.platform === 'redgifs' ? `redgifs:${post.id}:${v.key}` : undefined });
+//#store
+//~   // Posts with several qualities: pick one without asking.
+//~   const variantFile = (post, v) => ({ url: v.url, name: v.name });
+//#end
   BD.pickVariant = function (post, quality) {
     const vs = post.variants;
     if (!vs || !vs.length) return post;
@@ -592,6 +637,7 @@
     post.files = [variantFile(post, v)];
     return post;
   };
+//#full
   // ...or ask: honours the saved choice (Settings > RedGIFs quality), otherwise shows the preview dialog.
   // The Download button never opens a dialog: it saves the quality chosen in Settings (HD by default).
   BD.chooseVariant = async function (post) {
@@ -599,7 +645,10 @@
     const s = await BD.getSettings();
     return BD.pickVariant(post, s.redgifsQuality === 'sd' ? 'sd' : 'hd');
   };
-  // After the player: apply the quality (and the already-loaded bytes, if a proxy was needed) the user picked.
+//#store
+//~   BD.chooseVariant = async (post) => BD.pickVariant(post, 'hd');
+//#end
+  // After the player: apply the quality (and the already-loaded bytes, if there are any) the user picked.
   BD.applyChoice = function (post, choice) {
     const v = post.variants.find((x) => x.key === choice.key) || post.variants[0];
     post.files = [choice.blob ? { ...variantFile(post, v), blob: choice.blob } : variantFile(post, v)];
@@ -737,6 +786,7 @@
         if (await isDone(e)) {
           job.stats.skipped++;
           job.stats.seen++;
+//#full
           // downloaded before - but maybe as an .mp4 that should now be a GIF: redo just that file, then drop the mp4
           if (e.upgrade && settings.bdsmlrGifify !== false) {
             try {
@@ -746,6 +796,7 @@
               job.errors.push(`${e.id}: could not redo as a GIF - ${err.message || err}`);
             }
           }
+//#end
           return;
         }
         try {
@@ -875,11 +926,21 @@ textarea.fld{min-height:52px;resize:vertical}
 .chip.on{background:#0f766e;border-color:#14b8a6}
 .chk{display:flex;align-items:center;gap:6px;color:#9ca3af;font-size:12px;margin-top:8px}
 `;
-  const ICON =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>';
-  const CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
-  const CROSS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-  const PLAY = '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>';
+  // round icons, drawn as elements
+  const SVG = 'http://www.w3.org/2000/svg';
+  const LINE = { fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+  const icon = (d, look) => {
+    const el = document.createElementNS(SVG, 'svg');
+    const path = document.createElementNS(SVG, 'path');
+    for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', ...look })) el.setAttribute(k, v);
+    path.setAttribute('d', d);
+    el.append(path);
+    return el;
+  };
+  const ICON = () => icon('M12 3v12m0 0-5-5m5 5 5-5M5 20h14', { ...LINE, 'stroke-width': '2.4' });
+  const CHECK = () => icon('M5 12.5l4.5 4.5L19 7.5', { ...LINE, 'stroke-width': '3' });
+  const CROSS = () => icon('M6 6l12 12M18 6L6 18', { ...LINE, 'stroke-width': '3' });
+  const PLAY = () => icon('M8 5.5v13l11-6.5z', { fill: 'currentColor' });
 
   function h(tag, props, ...kids) {
     const el = document.createElement(tag);
@@ -898,7 +959,7 @@ textarea.fld{min-height:52px;resize:vertical}
   let hideT = 0;
   let panelOpen = false;
   BD.formValues = {};
-  // Every site but bdsmlr has ONE floating button, repositioned to sit over whichever post you're hovering - it's
+  // There is ONE floating button (nearly everywhere), repositioned to sit over whichever post you're hovering - it's
   // not a separate button per post. A download/preview is async, so by the time one finishes, the mouse may well be
   // over a DIFFERENT post, and that different post's button must not suddenly show the first one's spinner or
   // result. This tracks each post's own last known status so the button only ever displays the status of the post
@@ -918,12 +979,12 @@ textarea.fld{min-height:52px;resize:vertical}
       root.append(h('style', {}, CSS));
     }
     const hb = h('button', { class: 'hb', title: 'Download' });
-    hb.innerHTML = ICON;
+    hb.append(ICON());
     // second round button, only on videos/GIFs: watch it first (sound, HD/SD) instead of downloading right away
     const pb = h('button', { class: 'hb pb', title: 'Preview: watch it and choose HD or SD' });
-    pb.innerHTML = PLAY;
+    pb.append(PLAY());
     const fab = h('button', { class: 'fab', title: 'BinDown' });
-    fab.innerHTML = ICON;
+    fab.append(ICON());
     const panel = h('div', { class: 'panel' });
     const toast = h('div', { class: 'toast' });
     root.append(hb, pb, fab, panel, toast);
@@ -1082,11 +1143,11 @@ textarea.fld{min-height:52px;resize:vertical}
     } catch (e) {}
     const job = BD.job;
     const running = job && (job.status === 'running' || job.status === 'starting');
-    // reloaded/updated since this page opened (on a site that never reloads its page, like bdsmlr, that's easy to miss)
+    // reloaded/updated since this page opened (on a site that never reloads its page, that's easy to miss)
     const label = !BD.alive() ? 'Refresh page to use' : running ? 'Downloading...' : bulksOf(ctx).length ? 'Download all' : ctx.single ? 'Download' : '';
     if (ui.fabLabel === label) return;
     ui.fabLabel = label;
-    ui.fab.innerHTML = ICON + (label ? '<span>' + label + '</span>' : '');
+    ui.fab.replaceChildren(ICON(), ...(label ? [h('span', {}, label)] : []));
     ui.fab.classList.toggle('wide', !!label);
     clampFab();
     positionPanel();
@@ -1226,7 +1287,7 @@ textarea.fld{min-height:52px;resize:vertical}
     if (!ui) return;
     ui.hb.className = 'hb' + (state === 'err' ? ' err' : state === 'ok' ? ' ok' : '');
     if (state === 'busy') ui.hb.replaceChildren(h('div', { class: 'spin' }));
-    else ui.hb.innerHTML = state === 'ok' ? CHECK : state === 'err' ? CROSS : ICON;
+    else ui.hb.replaceChildren((state === 'ok' ? CHECK : state === 'err' ? CROSS : ICON)());
   }
   let toastT = 0;
   function toast(text, bad) {
@@ -1305,7 +1366,7 @@ textarea.fld{min-height:52px;resize:vertical}
         if (cur && cur.el === el) setBtn('idle');
         return;
       }
-      if (post && post.variants) post = await BD.chooseVariant(post); // RedGIFs: saves the quality from Settings (HD by default)
+      if (post && post.variants) post = await BD.chooseVariant(post);
       if (!post || !post.files.length) throw new Error('No downloadable media found here.');
       const res = await BD.saveFiles(post);
       if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
@@ -1325,7 +1386,7 @@ textarea.fld{min-height:52px;resize:vertical}
   }
 
   const previewing = new Set(); // target elements with a preview request already in flight (pre-modal)
-  // The preview button: open the player (HD/SD, sound, proxy button) for what is under the cursor, and save the pick.
+  // The preview button: open the player for what is under the cursor, and save the pick.
   async function previewTarget(t) {
     const el = t.el;
     if (previewing.has(el)) return; // a stray double click shouldn't resolve this same post twice
@@ -1344,7 +1405,9 @@ textarea.fld{min-height:52px;resize:vertical}
       showBusy(false);
       const choice = await BD.previewVideo(post);
       if (!choice) return;
+//#full
       if (choice.remember) await BD.saveSetting({ redgifsQuality: choice.key === 'sd' ? 'sd' : 'hd' }).catch(() => {});
+//#end
       post = BD.applyChoice(post, choice);
       const res = await BD.saveFiles(post);
       if (res.canceled) throw new Error(SAVE_DIALOG_MSG);
@@ -1360,6 +1423,7 @@ textarea.fld{min-height:52px;resize:vertical}
   }
   BD.previewTarget = previewTarget;
 
+//#full
   // (older in-page player below)
   // Preview a video in a player and pick HD or SD. Resolves { key, blob?, remember } or null if cancelled.
   // In-page fallback player (used only if the extension-owned player can't be shown). The host page's security rules may
@@ -1452,6 +1516,7 @@ textarea.fld{min-height:52px;resize:vertical}
     });
   };
 
+//#end
   // Preview a video and pick a quality. Plays inside an extension-owned player (an iframe of the extension's own page), so
   // the site's security rules can't block the video and the fetch isn't limited by the site's CORS rules.
   // Resolves { key, blob?, remember } or null if cancelled.
@@ -1463,7 +1528,12 @@ textarea.fld{min-height:52px;resize:vertical}
       try {
         src = api.runtime.getURL('player/player.html');
       } catch (e) {
+//#full
         return resolve(previewInPage(post));
+//#store
+//~         toast('The preview cannot be shown on this page. The download button still works.', true);
+//~         return resolve(null);
+//#end
       }
       const frame = h('iframe', { src, allow: 'autoplay; fullscreen', class: 'pframe' });
       const modal = h('div', { class: 'modal' }, h('div', { class: 'card wide' }, frame));
@@ -1477,7 +1547,12 @@ textarea.fld{min-height:52px;resize:vertical}
       const timer = setTimeout(() => {
         if (!ready) {
           cleanup();
+//#full
           resolve(previewInPage(post));
+//#store
+//~           toast('The preview cannot be shown on this page. The download button still works.', true);
+//~           resolve(null);
+//#end
         }
       }, 3500);
       function onMsg(e) {
@@ -1711,7 +1786,11 @@ textarea.fld{min-height:52px;resize:vertical}
   BD.repairHere = async function () {
     const jobRuns = () => BD.job && !['finished', 'cancelled', 'error'].includes(BD.job.status);
     if (repairing || jobRuns() || !site || !BD.alive() || !BD.isCurrent()) return;
+//#full
     const help = { ...(site.again ? { [site.platform]: site.again } : {}), ...(BD.redgifs ? { redgifs: (p) => BD.redgifs.resolve(p.id) } : {}) };
+//#store
+//~     const help = site.again ? { [site.platform]: site.again } : {};
+//#end
     if (!Object.keys(help).length) return;
     repairing = true;
     let fixed = 0;

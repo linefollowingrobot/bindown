@@ -3,7 +3,7 @@
  *
  * Every quarter of an hour, and a minute after the browser starts:
  *   - downloads that were cut off (browser closed, connection lost) are looked up, and tried again if need be;
- *   - an address that no longer works (Instagram's and bdsmlr's expire within a day or so) can't be renewed from here:
+ *   - an address that no longer works (Instagram's, for example, expire within a day or so) can't be renewed from here:
  *     such files wait until a tab of that site is open, whose BinDown asks the site for the post again (see core.js).
  * A file you deleted yourself is never brought back: only what failed is tried again. */
 const Rec = globalThis.BDRecord;

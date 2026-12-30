@@ -40,10 +40,14 @@
   // Which site and post a file belongs to, from where it is: "reddit/pics", "abc123_Title_2.gif" -> { platform, id, owner }
   const NAMES = {
     reddit: /^([a-z0-9]{4,10})_/i,
+//#full
     bdsmlr: /^(\d{3,})_/,
+//#end
     twitter: /_(\d{8,20})(?:_\d+)?$/,
     pinterest: /^(\d{6,})(?:_\d+)?$/,
+//#full
     redgifs: /^([a-z0-9]{6,})(?:_sd)?$/i,
+//#end
     instagram: /^(?:\d{4}-\d\d-\d\d_)?([\w-]{6,}?)(?:_\d+of\d+)?$/,
   };
   const OTHER = /^(web|facebook|stories|whatsapp|misc)(\/|$)/i;

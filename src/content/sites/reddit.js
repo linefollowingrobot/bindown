@@ -1,5 +1,10 @@
+//#full
 /* Reddit: images, galleries, GIFs, v.redd.it videos (video + separate audio track), RedGIFs links, and bulk download of
  * whole subreddits / user profiles by sort (hot/new/top/rising/controversial), time range, post count or percentage. */
+//#store
+//~ /* Reddit: images, galleries, GIFs, v.redd.it videos (video + separate audio track), and bulk download of whole
+//~  * subreddits / user profiles by sort (hot/new/top/rising/controversial), time range, post count or percentage. */
+//#end
 (function (g) {
   'use strict';
   const BD = g.BinDown;
@@ -24,6 +29,7 @@
     return m ? m[0].replace(/\/?$/, '/') : null;
   };
 
+//#full
   // Reddit keeps its own video copy of many RedGIFs / external GIF posts on v.redd.it. It is hosted by Reddit (not RedGIFs),
   // so it still works when RedGIFs is geo-blocked - usually a bit lower quality, so it is only the fallback.
   function previewCopy(d, stem) {
@@ -37,7 +43,12 @@
     return [];
   }
 
+//#end
+//#full
   // Reddit post JSON -> { owner(sub), id, files[] } or { redgif: id, fallback: files[] }
+//#store
+//~   // Reddit post JSON -> { owner(sub), id, files[] }
+//#end
   function filesFromData(d) {
     if (d.crosspost_parent_list && d.crosspost_parent_list.length) d = d.crosspost_parent_list[0];
     const sub = d.subreddit || 'reddit';
@@ -60,12 +71,14 @@
       });
       return { ...base, files };
     }
+//#full
     {
       // a RedGIFs post: even when Reddit made its own preview video, prefer the real RedGIFs file (HD/SD) and keep the copy as fallback
       const dest0 = U.decodeEntities(d.url_overridden_by_dest || d.url || '');
       const rg0 = BD.redgifs.idFromUrl(dest0) || BD.redgifs.idFromUrl(JSON.stringify((d.media && d.media.oembed) || ''));
       if (rg0) return { ...base, redgif: rg0, fallback: previewCopy(d, stem) };
     }
+//#end
     const rv = (d.media && d.media.reddit_video) || (d.secure_media && d.secure_media.reddit_video) || (d.preview && d.preview.reddit_video_preview);
     if (rv && rv.fallback_url) {
       const v = rv.fallback_url.replace(/\?.*$/, '');
@@ -79,8 +92,10 @@
       return { ...base, files };
     }
     const dest = U.decodeEntities(d.url_overridden_by_dest || d.url || '');
+//#full
     const rg = BD.redgifs.idFromUrl(dest) || BD.redgifs.idFromUrl(JSON.stringify((d.media && d.media.oembed) || ''));
     if (rg) return { ...base, redgif: rg };
+//#end
     if (/\.gifv(\?|$)/i.test(dest)) {
       files.push({ url: dest.replace(/\.gifv/i, '.mp4'), name: `${stem}.mp4` });
       return { ...base, files };
@@ -105,6 +120,7 @@
     const d = j && j[0] && j[0].data && j[0].data.children && j[0].data.children[0] && j[0].data.children[0].data;
     if (!d) throw new Error('Could not read this post.');
     const r = filesFromData(d);
+//#full
     if (r.redgif) {
       try {
         return await BD.redgifs.resolve(r.redgif); // has HD/SD variants: BinDown previews it and lets you choose
@@ -123,6 +139,7 @@
         throw new Error(`RedGIFs could not be reached (${e.message}) and Reddit has no copy of this video.`);
       }
     }
+//#end
     if (!r.files.length) throw new Error('No downloadable media in this post (text or external link).');
     return r;
   }
@@ -212,20 +229,33 @@
     const L = parseLimit(vals.limit);
     const minScore = Number(vals.minScore) || 0;
     const s = await BD.getSettings();
+//#full
     const rgQuality = s.redgifsQuality === 'sd' ? 'sd' : 'hd'; // 'ask' can't prompt 1000 times: use HD
+//#end
     const label = targets.length === 1 ? `${targets[0].kind}/${targets[0].name}` : `${targets.length} subreddits / profiles`;
     const timed = sort === 'top' || sort === 'controversial';
+//#full
     let rgFails = 0; // circuit breaker: if RedGIFs keeps failing, stop waiting on it for every post
+//#end
 
     const entryFor = (d, target) => {
       const r = filesFromData(d);
+//#full
       if (!r.redgif && !r.files.length) return null; // text / link posts: nothing to download
+//#store
+//~       if (!r.files.length) return null; // text / link posts: nothing to download
+//#end
       const key = (target.kind === 'u' ? 'u_' : 'r_') + target.name.toLowerCase();
       const id = `${key}/${d.id}`;
       return {
         id,
+//#full
         folder: r.redgif ? '' : target.kind === 'u' ? 'reddit/u_' + target.name : 'reddit/' + (r.owner || 'reddit'),
+//#store
+//~         folder: target.kind === 'u' ? 'reddit/u_' + target.name : 'reddit/' + (r.owner || 'reddit'),
+//#end
         getPost: async () => {
+//#full
           let post = r;
           if (r.redgif) {
             const copy = r.fallback && r.fallback.length ? { ...r, files: r.fallback } : null;
@@ -243,6 +273,9 @@
               }
             }
           }
+//#store
+//~           const post = r;
+//#end
           const sub = r.owner || 'reddit';
           return Object.assign({}, post, {
             folder: target.kind === 'u' ? 'reddit/u_' + target.name : 'reddit/' + sub,
@@ -317,9 +350,15 @@
           // the post's top-right corner holds Reddit's "..." menu (save, hide, report): put our button on the media instead,
           // or - for posts without media - a little lower than the header
           const media = el.querySelector && el.querySelector('[slot="post-media-container"]');
+//#full
           // videos / GIFs / RedGIFs get a second (preview) button so Download can just download
           const attr = (n) => ((el.getAttribute && (el.getAttribute(n) || '')) || '').toLowerCase();
           const preview = /redgifs/.test(attr('domain') + attr('content-href') + attr('data-domain') + attr('data-url')) || ['video', 'gif'].includes(attr('post-type')) || /redgifs/.test(attr('post-type'));
+//#store
+//~           // videos / GIFs get a second (preview) button so Download can just download
+//~           const attr = (n) => ((el.getAttribute && (el.getAttribute(n) || '')) || '').toLowerCase();
+//~           const preview = ['video', 'gif'].includes(attr('post-type'));
+//#end
           // old.reddit: the post row spans the whole column, so a right-corner button ends up far from the post. Cap it.
           const oldReddit = el.tagName !== 'SHREDDIT-POST';
           if (p) return { el: media || el, ref: { permalink: p }, dy: media ? 0 : oldReddit ? 4 : 56, preview, maxWidth: oldReddit ? 600 : undefined };

@@ -1,18 +1,40 @@
 # BinDown
 
-Browser extension (Chrome + Firefox, Manifest V3) that downloads media from Instagram, Facebook, Pinterest, Reddit and RedGIFs.
-Plain JavaScript, no dependencies. Nothing is sent to any server other than the sites themselves.
+Browser extension (Chrome and Firefox, Manifest V3) that puts a download button on the picture or video under the mouse. It works on most websites, with extras for Instagram, Facebook, Pinterest, Reddit, X, WhatsApp Web, RedGIFs and bdsmlr.
+Plain JavaScript, no dependencies. There is no BinDown server: it talks to the sites themselves, and to the free proxies only where this file says so.
+
+**This repository is private and holds the full source.** The code is not open source; see [LICENSE](LICENSE).
+
+| | |
+|---|---|
+| Public page | https://linefollowingrobot.github.io/bindown/ (repository `bindown-extension`, public, no source code) |
+| Chrome, Edge, Brave, Opera, Vivaldi | installed by hand from the zip on that page; there is no Chrome Web Store listing |
+| Firefox | https://addons.mozilla.org/firefox/addon/bindown/ (1.0.0 submitted on 30 December 2026, waiting for review) |
+| Store texts and pictures | [store/](store/) |
 
 ## Build and install (debug mode)
 
 ```bash
-python scripts/build.py          # -> dist/chrome and dist/firefox  (add --zip for store-ready zips)
+python scripts/build.py          # -> dist/chrome and dist/firefox: the full edition
+python scripts/build.py --store  # -> dist/store: the public edition for the extension stores, with its zips
 ```
 
 - **Chrome / Edge:** `chrome://extensions` -> Developer mode -> *Load unpacked* -> `dist/chrome`
 - **Firefox:** `about:debugging#/runtime/this-firefox` -> *Load Temporary Add-on* -> `dist/firefox/manifest.json`
 
 Reload the extension and refresh the site tab after every rebuild. Log in to the sites in the same browser; BinDown uses your session.
+
+### Two editions
+
+The extension stores do not accept everything in here. `--store` builds an edition without recording on YouTube (it does nothing on YouTube at all), without the RedGIFs and bdsmlr modules, and without the free proxies. The code for these is not in its files. There, deleting exact copies when a folder is used again is off until you switch it on, and it does not run in private windows. In `src/` the lines are marked `//#full` ... `//#store` ... `//#end`; see `scripts/build.py`. The store edition has its own add-on id in Firefox.
+
+### Publishing a new version
+
+1. Raise `VERSION` in `scripts/build.py` and run `python scripts/build.py --store`.
+2. **Chrome and the others:** put `dist/store/bindown-chrome.zip` in a new release of `bindown-extension`, under the same file name; the page always links to the latest release. Never change `HAND_KEY` in `build.py`: it keeps people's settings when they update.
+3. **Firefox:** upload `dist/store/bindown-<version>-firefox.zip` in the Developer Hub, with the source as Mozilla requires: a zip of `src/`, `scripts/build.py` and `store/source-README.md` (as `README.md`).
+
+Only the `--store` edition is published, never the full one.
 
 ## Using it
 
@@ -143,6 +165,7 @@ src/content/common/clip.js  short silent .mp4 -> GIF (gif-encoder.js writes it, 
 src/content/sites/*.js   one file per site (detectTarget / resolve / context)
 src/clean/               the "Check my downloads" page
 src/popup/               settings + history
-scripts/build.py         makes dist/chrome and dist/firefox (the only difference is the manifest background + gecko id)
+scripts/build.py         makes dist/chrome and dist/firefox, and with --store the public edition and its zips
+store/                   texts, pictures and reviewer notes for the extension stores
 test/test.html           open via any static server; runs the parser and bulk-runner checks
 ```

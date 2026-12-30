@@ -5,14 +5,22 @@ const DEFAULTS = {
   fileConcurrency: 3,
   postConcurrency: 2,
   pageDelayMs: 1500,
+//#full
   redgifsQuality: 'hd',
   useProxy: true,
+//#end
   dedupeMedia: true,
   dedupeSimilar: true,
+//#full
   removeCopies: true,
+//#store
+//~   removeCopies: false,
+//#end
   autoRepair: true,
+//#full
   bdsmlrGifify: true,
   proxies: ['https://corsproxy.io/?url={url}', 'https://api.codetabs.com/v1/proxy/?quest={url}'],
+//#end
 };
 
 async function load() {
@@ -21,17 +29,21 @@ async function load() {
   $('root').value = s.rootFolder;
   $('fc').value = s.fileConcurrency;
   $('pd').value = s.pageDelayMs;
+//#full
   $('rq').value = s.redgifsQuality === 'sd' ? 'sd' : 'hd';
   $('px').checked = !!s.useProxy;
   $('pl').value = s.proxies.join('\n');
+//#end
   $('dd').checked = s.dedupeMedia !== false;
   $('ds').checked = s.dedupeSimilar !== false;
   $('rc').checked = s.removeCopies !== false;
+//#full
   $('gf').checked = s.bdsmlrGifify !== false;
+//#end
   $('ar').checked = s.autoRepair !== false;
   BDRecord.counts().then((c) => {
     const n = (x) => x.toLocaleString();
-    $('recNow').textContent = `${n(c.ok)} files on record.` + (c.retry + c.ask ? ` ${n(c.retry + c.ask)} failed ones will be tried again.` : '') + (c.gone ? ` ${n(c.gone)} could not be downloaded.` : '');
+    $('recNow').textContent = `${n(c.ok)} ${c.ok === 1 ? 'file' : 'files'} on record.` + (c.retry + c.ask ? ` ${n(c.retry + c.ask)} failed ones will be tried again.` : '') + (c.gone ? ` ${n(c.gone)} could not be downloaded.` : '');
   }, () => {});
   const { imgs = [] } = await api.storage.local.get('imgs');
   $('imgCount').textContent = imgs.length + ' remembered';
@@ -71,30 +83,40 @@ $('clean').addEventListener('click', () => {
   window.close();
 });
 if (typeof showDirectoryPicker !== 'function') $('cleanHint').textContent += ' Firefox lets an extension see and delete by itself only what it saved since Firefox was started, so use this for older files.';
+//#full
 $('rglink').addEventListener('click', () => {
   api.tabs.create({ url: api.runtime.getURL('redgifs/redgifs.html') });
   window.close();
 });
+//#end
 
 $('save').addEventListener('click', async () => {
   const { settings = {} } = await api.storage.local.get('settings');
   const clamp = (v, a, b, d) => (Number.isFinite(+v) ? Math.min(b, Math.max(a, +v)) : d);
+//#full
   // proxy templates must be https and contain {url}
   const proxies = $('pl').value.split('\n').map((x) => x.trim()).filter((x) => /^https:\/\/.+\{url\}/.test(x));
+//#end
   await api.storage.local.set({
     settings: {
       ...settings,
       rootFolder: $('root').value.trim() || 'BinDown',
       fileConcurrency: clamp($('fc').value, 1, 6, 3),
       pageDelayMs: clamp($('pd').value, 500, 15000, 1500),
+//#full
       redgifsQuality: $('rq').value,
       useProxy: $('px').checked,
+//#end
       dedupeMedia: $('dd').checked,
       dedupeSimilar: $('ds').checked,
       removeCopies: $('rc').checked,
+//#full
       bdsmlrGifify: $('gf').checked,
+//#end
       autoRepair: $('ar').checked,
+//#full
       proxies: proxies.length ? proxies : DEFAULTS.proxies,
+//#end
     },
   });
   $('saved').textContent = 'Saved';

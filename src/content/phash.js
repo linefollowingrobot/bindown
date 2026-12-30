@@ -73,8 +73,7 @@
     return { h: w >= 48 && hgt >= 48 ? dhashFromGray(gray) : null, w, hgt, bytes: blob.size };
   }
 
-  // gif included: a "GIF" bdsmlr saved as a silent .mp4 may already have been re-encoded (see gifify.js) into a real
-  // .gif file by the time this runs - that's still a picture whose look-alikes are worth catching, same as a jpeg.
+  // gif included: that's still a picture whose look-alikes are worth catching, same as a jpeg.
   const IMG_EXT = /\.(jpe?g|png|webp|bmp|gif)(\?|$)/i;
   const isImageFile = (f) => (f.blob ? /^image\/(jpeg|png|webp|bmp|gif)/.test(f.blob.type) : IMG_EXT.test(f.name || ''));
 

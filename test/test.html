@@ -1176,7 +1176,11 @@ setTimeout(async () => {
     eq('repair by a tab: left to the newer copy of BinDown when there is one', [sent.length, left.length], [0, 2]);
     document.documentElement.dataset.bindown = BD.instance;
     BD.register(S); // (an earlier test put a site of its own in its place)
-    await BD.repairHere();
+    // BinDown also starts this by itself after 5 seconds, and a call while one is running does nothing: wait for the turn
+    for (let i = 0; i < 40 && sent.length < 3; i++) {
+      await BD.repairHere();
+      if (sent.length < 3) await BD.util.sleep(250);
+    }
     document.documentElement.dataset.bindown = owner;
     chrome.runtime.sendMessage = real; S.again = again;
     const dl = sent.filter((m) => m.type === 'bd:download').flatMap((m) => m.files.map((f) => [m.folder, f.url, f.redo, f.was]));
