@@ -627,7 +627,15 @@
    * are plain fixed-position elements appended to the page (not inside the site's own shadow roots), so the site's
    * own re-renders can never wipe them out, and clicking one downloads only that post, same as the floating button. */
   const BTN = 34;
-  const DL_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M5 20h14"/></svg>';
+  const dlIcon = () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const look = { viewBox: '0 0 24 24', width: 16, height: 16, fill: 'none', stroke: 'currentColor', 'stroke-width': 2.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+    for (const [k, v] of Object.entries(look)) svg.setAttribute(k, v);
+    path.setAttribute('d', 'M12 3v12m0 0-5-5m5 5 5-5M5 20h14');
+    svg.append(path);
+    return svg;
+  };
   const tracked = new Map(); // media element -> its button
   let overlay = null;
   function overlayRoot() {
@@ -643,7 +651,7 @@
     const btn = document.createElement('button');
     btn.title = 'Download this picture/video';
     btn.style.cssText = `all:initial;position:fixed;box-sizing:border-box;width:${BTN}px;height:${BTN}px;border-radius:50%;border:2px solid rgba(255,255,255,.9);background:linear-gradient(135deg,#14b8a6,#0f766e);color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 8px rgba(0,0,0,.45);pointer-events:auto;`;
-    btn.innerHTML = DL_ICON;
+    btn.replaceChildren(dlIcon());
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -659,7 +667,11 @@
     const timeout = new Promise((resolve) => (t = setTimeout(() => resolve(post), ms)));
     return Promise.race([withGifConversion(post).catch(() => post), timeout]).finally(() => clearTimeout(t));
   }
-  const SPIN = '<span style="all:initial;display:block;box-sizing:border-box;width:16px;height:16px;border:3px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:bindown-spin .7s linear infinite"></span>';
+  const spinner = () => {
+    const el = document.createElement('span');
+    el.style.cssText = 'all:initial;display:block;box-sizing:border-box;width:16px;height:16px;border:3px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;animation:bindown-spin .7s linear infinite';
+    return el;
+  };
   function ensureSpinStyle() {
     if (document.getElementById('bindown-spin-style')) return;
     const s = document.createElement('style');
@@ -672,7 +684,7 @@
     if (btn.disabled) return;
     btn.disabled = true;
     ensureSpinStyle();
-    btn.innerHTML = SPIN; // working - not just greyed out
+    btn.replaceChildren(spinner()); // working - not just greyed out
     try {
       if (BD.alive && !BD.alive()) throw new Error(BD.RELOADED_MSG);
       const host = closestDeep(media, isPostHost);
@@ -692,7 +704,7 @@
       btn.style.background = '#dc2626';
       BD.toast(e.message || String(e), true);
     }
-    btn.innerHTML = DL_ICON;
+    btn.replaceChildren(dlIcon());
     setTimeout(() => {
       btn.style.background = 'linear-gradient(135deg,#14b8a6,#0f766e)';
       btn.style.opacity = '';

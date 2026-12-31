@@ -2,23 +2,29 @@
 
     python scripts/build.py          # builds both, plus icons
     python scripts/build.py --zip    # also writes dist/bindown-chrome.zip and dist/bindown-firefox.zip
-    python scripts/build.py --store  # the public edition instead: dist/store/chrome, dist/store/firefox, and their zips
+    python scripts/build.py --store  # the edition for Firefox Add-ons instead: dist/store/chrome, dist/store/firefox, and their zips
+    python scripts/build.py --site   # what people download from the web page: dist/site/chrome, dist/site/firefox, and their zips
 
 The store edition leaves out what the extension stores do not accept: recording on YouTube, the modules for adult sites
 and the free proxies. The code for these is not in its files at all. In src/ the lines are marked:
-    //#full  ...only in the full edition...  //#store  //~ ...only in the store edition...  //#end      (HTML: <!--#full--> <!--#end-->)
+    //#full  ...not in the store edition...  //#store  //~ ...only in the store edition...  //#end      (HTML: <!--#full--> <!--#end-->)
+
+The site edition is the full one, for other people's computers: see SITE_DEFAULTS. Its Firefox zip has to be signed by Mozilla
+("On your own" in the Developer Hub) before Firefox installs it.
 """
 import json, re, shutil, struct, sys, zipfile, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC, DIST = ROOT / "src", ROOT / "dist"
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 STORE = "--store" in sys.argv
+SITE = "--site" in sys.argv
+PUBLIC = STORE or SITE
 HOMEPAGE = "https://linefollowingrobot.github.io/bindown/"
-# Only in the zip people install by hand: with it Chrome gives BinDown the same id in every folder, so a newer version
+# Only in the site edition's Chrome zip, which people install by hand: with it Chrome gives BinDown the same id in every folder, so a newer version
 # unpacked somewhere else keeps its settings and record. (A public key; stores want a package without it.)
-HAND_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsEu7UvQ9QHfrMRnfePA+QTonJX6TiXdi4KF3gXGWVFT/5+vHfmouDNRy9W8jlMby1pS6kXaLXxTa6VQHvcCc56EoVXOQwwvmW4ATTbqbLVtBzc926EzlEt7jQAXXls5KLp1By7NU9gAoke+HC5SNpN9FGLhtRTgDmvCfGKfCRS4/HMuO3abflEDkj8HxW0lyPG2yxFso6TNNhBDObQl7Bpg/aORyNNtR97qWW5ZrhnXRUPPwNrOb8vn8FwEvXB4lG7iRXPzmRgrbyLAgya6yg5txGA+BdBRYEa9iy7xHC9awV4++gO/XnfKcahJgaGSb9+93Sy+MQvsXevxLZhuHpQIDAQAB"
+HAND_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxQYMyust9QL3BPjsdmBJ67gesIGDarHPaj61VbGA/jvtLjxkxPBoXBl/0Bya+NOYIskQ4UfYZ7fqldkXSJ4QcuknaJy87Hm+8eeTcfZU3Rb2iTz8wogOoq21Eexf81Xa62djGBt0Zv0HB5MvQEvD7hgSDrms/3kIiFy0CZLUYhIAeeYgvUUFT5wspI6+uUoP47BC0tT5c6Ifw6Lc4hv4Wj4WEBqOMpuNJdJ1PAasYfw+aT16Tav3Ow5wzUl4KRnsTcL99xlPy91oR+6aYC+Nm34RGs3BMEiSPqYNvon1SKC1sj1XrtEhHgE2LvlLybXYUL/qV6aMgYgmN+vCJz5JzwIDAQAB"
 
 PINTEREST = ["com", "co.uk", "ca", "de", "fr", "es", "it", "in", "com.au"]
 X_MATCHES = ["*://x.com/*", "*://*.x.com/*", "*://twitter.com/*", "*://*.twitter.com/*"]
@@ -36,6 +42,13 @@ GROUPS = [
 # not in the store edition
 FULL_ONLY = ["content/common/redgifs.js", "content/common/gifify.js", "content/common/clip.js", "content/common/gif-encoder.js", "content/common/gif-pool.js",
              "content/common/gif-worker.js", "content/sites/redgifs.js", "content/sites/bdsmlr.js", "redgifs"]
+# In the site edition these start switched off: deleting files, and sending addresses through other people's servers, are
+# for each person to switch on in the popup. (file: how often the text is in it)
+SITE_DEFAULTS = [
+    ("removeCopies: true", "removeCopies: false", {"background.js": 1, "content/core.js": 1, "popup/popup.js": 1}),
+    ("useProxy: true", "useProxy: false", {"background.js": 1, "content/core.js": 1, "popup/popup.js": 1, "redgifs/redgifs.js": 1}),
+    ("s.useProxy === false ?", "!s.useProxy ?", {"player/player.js": 1}),
+]
 YOUTUBE = ["*://*.youtube.com/*", "*://*.youtube-nocookie.com/*", "*://youtu.be/*"]
 if STORE:
     GROUPS = [(m, [f for f in js if f not in FULL_ONLY]) for m, js in GROUPS if not any("redgifs.com" in x or "bdsmlr.com" in x for x in m)]
@@ -160,10 +173,13 @@ def manifest(browser):
         + [{"matches": matches, "js": js, "run_at": "document_idle", "all_frames": False} for matches, js in GROUPS]
         + [{"matches": ["<all_urls>"], "js": ANY, "run_at": "document_idle", "all_frames": True, "match_about_blank": True, "match_origin_as_fallback": True}],
     }
-    if STORE:
+    if PUBLIC:
         m["description"] = "Save pictures and videos from the page you are on with one click. Skips what you already have. No account, no ads, no tracking."
         m["homepage_url"] = HOMEPAGE
         m["incognito"] = "not_allowed"  # its record of downloads must never hold anything from a private window (Mozilla's rule)
+    if SITE and browser == "chrome":
+        m["key"] = HAND_KEY
+    if STORE:
         m["content_scripts"][-1]["exclude_matches"] = YOUTUBE
     if browser == "chrome":
         m["background"] = {"service_worker": "background.js"}
@@ -180,6 +196,8 @@ def manifest(browser):
         if STORE:  # its own id, for good: Mozilla ties the listing to it (and it can be installed beside the full edition)
             m["background"]["scripts"] = [f for f in m["background"]["scripts"] if f not in FULL_ONLY]
             m["browser_specific_settings"]["gecko"].update({"id": "bindown@linefollowingrobot", "strict_min_version": "140.0"})
+        if SITE:  # an id of its own: under the store edition's, Firefox would replace it with that one at the next update
+            m["browser_specific_settings"]["gecko"].update({"id": "bindown-full@linefollowingrobot", "strict_min_version": "140.0", "update_url": HOMEPAGE + "updates.json"})
     return m
 
 
@@ -199,7 +217,7 @@ def edition(text, name):
 
 
 def build(browser):
-    out = (DIST / "store" if STORE else DIST) / browser
+    out = (DIST / "store" if STORE else DIST / "site" if SITE else DIST) / browser
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(SRC, out)
@@ -210,22 +228,21 @@ def build(browser):
         new = edition(old, f.name)
         if new != old:
             f.write_bytes(new.encode("utf-8"))
+    for old, new, files in SITE_DEFAULTS if SITE else []:
+        for f, n in files.items():
+            text = (out / f).read_bytes().decode("utf-8")
+            assert text.count(old) == n, f"{f}: {old!r} is there {text.count(old)} times, not {n}"
+            (out / f).write_bytes(text.replace(old, new).encode("utf-8"))
+        left = [f.name for f in out.rglob("*.js") if old in f.read_text(encoding="utf-8")]
+        assert not left, f"{old!r} is still in {left}"
     (out / "manifest.json").write_text(json.dumps(manifest(browser), indent=2), encoding="utf-8")
     print("built", out)
-    if STORE or "--zip" in sys.argv:
+    if PUBLIC or "--zip" in sys.argv:
         name = f"bindown-{VERSION}-{browser}.zip" if STORE else f"bindown-{browser}.zip"
         with zipfile.ZipFile(out.parent / name, "w", zipfile.ZIP_DEFLATED) as z:
             for f in sorted(x for x in out.rglob("*") if x.is_file()):
                 z.write(f, f.relative_to(out).as_posix())
         print("built", out.parent / name)
-    if STORE and browser == "chrome":  # the same files for installing by hand, from the web page
-        with zipfile.ZipFile(out.parent / "bindown-chrome.zip", "w", zipfile.ZIP_DEFLATED) as z:
-            for f in sorted(x for x in out.rglob("*") if x.is_file()):
-                data = f.read_bytes()
-                if f == out / "manifest.json":
-                    data = json.dumps({**json.loads(data), "key": HAND_KEY}, indent=2).encode()
-                z.writestr(f.relative_to(out).as_posix(), data)
-        print("built", out.parent / "bindown-chrome.zip")
 
 
 if __name__ == "__main__":

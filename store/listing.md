@@ -1,6 +1,6 @@
 # Texts and pictures for the extension stores
 
-Firefox: 1.0.0 submitted on 30 December 2026, https://addons.mozilla.org/firefox/addon/bindown/ (manage: https://addons.mozilla.org/developers/addon/bindown/edit). Mozilla wants the source with every version, because build.py leaves lines out: a zip of `src/`, `scripts/build.py` and `store/source-README.md` as `README.md`.
+Mozilla wants the source with every version, because build.py leaves lines out: a zip of `src/`, `scripts/build.py` and `store/source-README.md` as `README.md`.
 
 Packages: `python scripts/build.py --store` -> `dist/store/bindown-<version>-chrome.zip` (Chrome, Edge, Opera) and `-firefox.zip`.
 `dist/store/bindown-chrome.zip` is the one people install by hand from the web page (its manifest has a `key`, which stores refuse).
@@ -10,7 +10,7 @@ Packages: `python scripts/build.py --store` -> `dist/store/bindown-<version>-chr
 | Name | BinDown |
 | Page | https://linefollowingrobot.github.io/bindown/ |
 | Privacy policy | https://linefollowingrobot.github.io/bindown/privacy.html |
-| Support | https://github.com/linefollowingrobot/bindown/issues |
+| Support | the_line_following_robot@proton.me |
 | Licence | All rights reserved |
 | Language | English |
 | Category | Chrome: Tools. Edge: Productivity. Firefox: Download Management; Photos, Music & Videos. Opera: Productivity |
@@ -23,6 +23,8 @@ Save pictures and videos from the page you are on with one click. Skips what you
 ## Description
 
 BinDown puts a small button on the picture or video under your mouse. Click it, and the file is saved in your Downloads folder.
+
+This is the smaller version. For the full version, which also works on YouTube, go to https://linefollowingrobot.github.io/bindown/ and download it there.
 
 What you can do with it:
 
@@ -40,7 +42,7 @@ It keeps your folder tidy:
 
 Private by design: BinDown has no server, no account, no ads and no statistics. Your settings and your list of downloads stay in your browser. It only contacts the websites you use it on.
 
-What it does not do: BinDown does not work on YouTube. It cannot save copy-protected (DRM) video, and it does not get around paywalls or logins.
+What it does not do: this version does not work on YouTube. It cannot save copy-protected (DRM) video, and it does not get around paywalls or logins.
 
 Please save only what is yours or what you have permission to keep. BinDown is not connected with any of the websites named here.
 

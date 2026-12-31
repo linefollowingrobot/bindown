@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BinDown: save pictures and videos from the page you are on</title>
+<meta name="description" content="A free browser extension that puts a small download button on the picture or video under your mouse. No account, no ads, no tracking.">
+<link rel="canonical" href="https://linefollowingrobot.github.io/bindown/">
+<meta property="og:title" content="BinDown: save pictures and videos where you see them">
+<meta property="og:description" content="A free browser extension that puts a small download button on the picture or video under your mouse.">
+<meta property="og:image" content="https://linefollowingrobot.github.io/bindown/img/og.png">
+<meta property="og:url" content="https://linefollowingrobot.github.io/bindown/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="img/icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><div class="wrap">
+  <a class="brand" href="./"><img src="img/icon.png" alt="" width="30" height="30">BinDown</a>
+  <a href="#get">Install</a><a class="hide" href="#questions">Questions</a><a href="privacy.html">Privacy</a>
+</div></header>
+
+<main>
+<div class="wrap">
+  <div class="top">
+    <h1>Save pictures and videos where you see them</h1>
+    <div>
+      <p>BinDown puts a small button on the picture or video under your mouse. Click it, and the file is in your Downloads folder.</p>
+      <a class="btn" href="#get">Install BinDown, free</a>
+    </div>
+  </div>
+  <div class="try" id="try">
+    <div class="pic"><img src="img/0.jpg" alt="A lake below purple hills at dusk" width="1200" height="800"></div>
+    <div class="pic"><img src="img/1.jpg" alt="Green forest hills under a pale sun" width="1200" height="800"></div>
+    <div class="pic"><img src="img/2.jpg" alt="Dark ridges under the moon" width="1200" height="800"></div>
+    <div class="pic"><img src="img/3.jpg" alt="Red hills in front of a low sun" width="1200" height="800"></div>
+    <div class="pic"><img src="img/4.jpg" alt="Snowy hills in fog" width="1200" height="800"></div>
+  </div>
+  <p class="said" id="said" role="status">Try it on these pictures. This is a demonstration, so nothing is saved.</p>
+</div>
+
+<section id="get"><div class="wrap">
+  <h2>Install</h2>
+  <div class="how">
+    <div>
+      <h3>Chrome, Edge, Brave, Opera, Vivaldi</h3>
+      <p>BinDown isn't in the Chrome Web Store, so you add it yourself. You do this once, and it stays installed when you close the browser or restart the computer.</p>
+      <a class="btn" href="bindown-chrome.zip">Download BinDown (zip)</a>
+    </div>
+    <ol>
+      <li><b>Unpack the zip</b> into a folder you will keep, for example in Documents. On Windows, right-click it and choose <b>Extract All</b>.</li>
+      <li><b>Open the extensions page:</b> type <code>chrome://extensions</code> in the address bar. In Edge it is <code>edge://extensions</code>, in Opera <code>opera://extensions</code>.</li>
+      <li><b>Switch on Developer mode</b> and leave it on. The browser turns BinDown off without it.</li>
+      <li><b>Click Load unpacked</b> and choose the folder you unpacked, the one with <code>manifest.json</code> in it.</li>
+      <li><b>Refresh your open tabs.</b> The button now appears on pictures and videos.</li>
+    </ol>
+  </div>
+  <div class="how">
+    <div>
+      <h3>Firefox</h3>
+      <p>For Firefox 140 or newer, on a computer. It stays installed and updates itself.</p>
+      <a class="btn" href="bindown-firefox.xpi">Add to Firefox</a>
+    </div>
+    <ol>
+      <li><b>Click the button.</b> If Firefox says the page wants to install an add-on, choose <b>Continue to Installation</b>.</li>
+      <li><b>Click Add</b> when Firefox shows what BinDown may do.</li>
+      <li><b>Refresh your open tabs.</b></li>
+    </ol>
+  </div>
+  <div class="get">
+    <div><h3>Updating</h3><span>Firefox does it by itself. In Chrome and the others, download the new zip, unpack it, and load that folder in the same way. It takes the place of the old one and keeps your settings.</span></div>
+  </div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>What it does</h2>
+  <div class="row"><div><h3>Choose the quality of a video</h3><p>When a page offers a video in several qualities, you get a list. Type a start and end time to keep only a part. For live streams, choose how much of the past and the future you want.</p></div><img src="img/shot-quality.png" alt="BinDown's list of video qualities, with fields for the start and end time" width="1280" height="800" loading="lazy"></div>
+  <div class="row"><div><h3>Keep browsing while it downloads</h3><p>Long videos download in the background. A small box shows how far they are. Close the page if you like: the download goes on, and starts again if the browser was closed in the middle.</p></div><img src="img/shot-progress.png" alt="A video page with BinDown's progress box in the corner" width="1280" height="800" loading="lazy"></div>
+  <div class="row"><div><h3>No file twice</h3><p>BinDown looks in the folder first, and skips what is already there. <b>Check my downloads</b> goes through files you saved earlier and finds copies, broken files and videos with the wrong ending. It changes nothing until you say so.</p></div><img src="img/shot-check.png" alt="The Check my downloads page listing copies and files with the wrong ending" width="1280" height="800" loading="lazy"></div>
+</div></section>
+
+<section><div class="wrap">
+  <h2>Good to know</h2>
+  <div class="facts">
+    <div><h3>Whole profiles and boards</h3><p>On Instagram, Facebook, Pinterest, Reddit and X there is also a panel to save all the media of a profile, board or subreddit that you can see. Run it again later and it only fetches what is new.</p></div>
+    <div><h3>YouTube</h3><p>Choose <b>Record it while it plays</b>. It records at normal speed, so ten minutes of video take ten minutes. YouTube's terms don't allow downloading without permission, so use this for your own videos or ones you may keep.</p></div>
+    <div><h3>Failed downloads</h3><p>What was cut off is tried again by itself. <b>Check my downloads</b> lists what could not be saved, and why.</p></div>
+    <div><h3>Where files go</h3><p>Into a BinDown folder inside your Downloads folder, sorted by website or profile. You can rename the folder in the settings.</p></div>
+    <div><h3>What it won't do</h3><p>It can't save copy-protected video such as Netflix or Disney+, and it doesn't get around paywalls or logins.</p></div>
+  </div>
+</div></section>
+
+<div class="band"><div class="wrap">
+  <h2>Nothing leaves your computer</h2>
+  <p>BinDown has no server, no account, no ads and no statistics. Your files, settings and download list stay in your browser. It only talks to the websites you use it on. <a href="privacy.html">Read the privacy policy</a></p>
+  <p>Only save what is yours or what you have permission to keep. The rights to a picture or video stay with whoever made it.</p>
+</div></div>
+
+<section id="questions" class="qa"><div class="wrap">
+  <h2>Questions</h2>
+  <details><summary>Why does it ask for access to all websites?</summary><p>To put the button on pictures and videos, it has to see the page you are on, and any page can have them. It reads the page to find the picture or video, on your computer.</p></details>
+  <details><summary>No button appears on a page. What now?</summary><p>Refresh the page first: tabs that were open before you installed BinDown need that. In Firefox, open <code>about:addons</code>, choose BinDown, then Permissions, and allow access to all websites. The browser's own pages and its extension store never show the button.</p></details>
+  <details><summary>Why is my video a .ts file?</summary><p>Some websites send video in that format, and BinDown keeps it as it is. VLC and most other players open it.</p></details>
+  <details><summary>Does it cost anything?</summary><p>No. There is no paid version either.</p></details>
+  <details><summary>Something doesn't work. Where do I say so?</summary><p>Write to <a href="mailto:the_line_following_robot@proton.me">the_line_following_robot@proton.me</a> with the address of the page and the message you saw.</p></details>
+</div></section>
+</main>
+
+<footer><div class="wrap"><p>© 2026 Line Following Robot. BinDown is not connected with any of the websites or companies named here.</p><a href="privacy.html">Privacy policy</a><a href="mailto:the_line_following_robot@proton.me">Report a problem</a></div></footer>
+
+<script>
+// the demonstration: the same button BinDown shows
+const mark = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="${d}"/></svg>`;
+const ARROW = mark('M12 3v12m0 0-5-5m5 5 5-5M5 20h14'), CHECK = mark('M5 12.5l4.5 4.5L19 7.5'), said = document.getElementById('said');
+for (const pic of document.querySelectorAll('.pic')) {
+  const b = document.createElement('button');
+  b.className = 'dl'; b.type = 'button'; b.innerHTML = ARROW;
+  b.setAttribute('aria-label', 'Download (demonstration): ' + pic.firstElementChild.alt);
+  let had = false;
+  b.onclick = () => {
+    said.textContent = had ? 'Already downloaded, so BinDown would skip it. (Nothing is saved here.)' : 'With BinDown, this picture would now be in Downloads/BinDown. (Nothing is saved here.)';
+    had = true; b.classList.add('ok'); b.innerHTML = CHECK;
+    clearTimeout(b.t); b.t = setTimeout(() => { b.classList.remove('ok'); b.innerHTML = ARROW; }, 2500);
+  };
+  pic.append(b);
+}
+</script>
+</body>
+</html>

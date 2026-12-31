@@ -8,8 +8,8 @@ Plain JavaScript, no dependencies. There is no BinDown server: it talks to the s
 | | |
 |---|---|
 | Public page | https://linefollowingrobot.github.io/bindown/ (repository `bindown-extension`, public, no source code) |
-| Chrome, Edge, Brave, Opera, Vivaldi | installed by hand from the zip on that page; there is no Chrome Web Store listing |
-| Firefox | https://addons.mozilla.org/firefox/addon/bindown/ (1.0.0 submitted on 30 December 2026, waiting for review) |
+| Chrome, Edge, Brave, Opera, Vivaldi | installed by hand from the zip on that page (the full version) |
+| Firefox | full version: signed by Mozilla, on that page. Smaller version: https://addons.mozilla.org/firefox/addon/bindown-app/ |
 | Store texts and pictures | [store/](store/) |
 
 ## Build and install (debug mode)
@@ -30,11 +30,12 @@ The extension stores do not accept everything in here. `--store` builds an editi
 
 ### Publishing a new version
 
-1. Raise `VERSION` in `scripts/build.py` and run `python scripts/build.py --store`.
-2. **Chrome and the others:** put `dist/store/bindown-chrome.zip` in a new release of `bindown-extension`, under the same file name; the page always links to the latest release. Never change `HAND_KEY` in `build.py`: it keeps people's settings when they update.
-3. **Firefox:** upload `dist/store/bindown-<version>-firefox.zip` in the Developer Hub, with the source as Mozilla requires: a zip of `src/`, `scripts/build.py` and `store/source-README.md` (as `README.md`).
+1. Raise `VERSION` in `scripts/build.py`. Run `python scripts/build.py --site` (the full version, for the page) and `python scripts/build.py --store` (the smaller one, for Firefox Add-ons).
+2. **Firefox, full version:** upload `dist/site/bindown-firefox.zip` in the Developer Hub ("On your own"), with the source: a zip of `src/`, `scripts/build.py` and a README made from `store/source-README.md`. Mozilla returns a signed .xpi.
+3. **The page:** put the .xpi (as `bindown-firefox.xpi`), `dist/site/bindown-chrome.zip` and a new `updates.json` (version and sha256 of the .xpi) in `docs/` of the public repository, with the page from `site/`.
+4. **Firefox Add-ons:** upload `dist/store/bindown-<version>-firefox.zip`, with the source in the same way.
 
-Only the `--store` edition is published, never the full one.
+Never change `HAND_KEY` or the add-on ids in `build.py`: they keep people's settings when they update.
 
 ## Using it
 
