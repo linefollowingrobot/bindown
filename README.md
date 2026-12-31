@@ -32,7 +32,7 @@ The extension stores do not accept everything in here. `--store` builds an editi
 
 1. Raise `VERSION` in `scripts/build.py`. Run `python scripts/build.py --site` (the full version, for the page) and `python scripts/build.py --store` (the smaller one, for Firefox Add-ons).
 2. **Firefox, full version:** upload `dist/site/bindown-firefox.zip` in the Developer Hub ("On your own"), with the source: a zip of `src/`, `scripts/build.py` and a README made from `store/source-README.md`. Mozilla returns a signed .xpi.
-3. **The page:** put the .xpi (as `bindown-firefox.xpi`), `dist/site/bindown-chrome.zip` and a new `updates.json` (version and sha256 of the .xpi) in `docs/` of the public repository, with the page from `site/`.
+3. **The page:** put the .xpi (as `bindown-firefox.xpi`), `dist/site/bindown-chrome.zip` and a new `updates.json` (version and sha256 of the .xpi) in `public/docs/`.
 4. **Firefox Add-ons:** upload `dist/store/bindown-<version>-firefox.zip`, with the source in the same way.
 
 Never change `HAND_KEY` or the add-on ids in `build.py`: they keep people's settings when they update.
@@ -167,6 +167,7 @@ src/content/sites/*.js   one file per site (detectTarget / resolve / context)
 src/clean/               the "Check my downloads" page
 src/popup/               settings + history
 scripts/build.py         makes dist/chrome and dist/firefox, and with --store the public edition and its zips
+public/                  the web page, its guide and both downloads: exactly what the public repository `bindown` holds
 store/                   texts, pictures and reviewer notes for the extension stores
 test/test.html           open via any static server; runs the parser and bulk-runner checks
 ```

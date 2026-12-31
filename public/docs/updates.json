@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "bindown-full@linefollowingrobot": {
+      "updates": [
+        {
+          "version": "1.1.1",
+          "update_link": "https://linefollowingrobot.github.io/bindown/bindown-firefox.xpi",
+          "update_hash": "sha256:29db07986d8e2c78588dcef886eb73fd94dd11e51f468cf9916c05ed3ddbb7af",
+          "applications": {
+            "gecko": {
+              "strict_min_version": "140.0"
+            }
+          }
+        }
+      ]
+    }
+  }
+}
